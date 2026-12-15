@@ -1,0 +1,734 @@
+// flame::materials - materials made in code. A Flame material (.flmt, made in FlameEncoder) is four RGBA8 maps:
+// albedo, a tangent-space normal map, detail (height, roughness, metallic, ambient occlusion) and emission. The
+// levels name theirs (materials/brick_material.flmt, grass, stucco...), but those files aren't in the repository,
+// so these stand in for them: the same four maps, drawn from noise and patterns. A Surface says what to draw (a
+// pattern, its colors, how rough and how metallic it is, how deep its relief); surfaceOf picks one for a level's
+// material name.
+
+import std::collections;
+import std::io;
+import std::string;
+import flame::math;
+
+// One of a material's maps: width by height RGBA8 texels, rows from the top.
+struct Map
+{
+    var width: int64;
+    var height: int64;
+    var texels: List<uint8>;
+
+    // A map of one color, `size` texels square.
+    static def filled(r: uint8, g: uint8, b: uint8, a: uint8, size: int64 = 1L) -> Map
+    {
+        var out = Map{size, size};
+        out.texels = List<uint8>::withCapacity(size * size * 4L);
+        for (i in Range(size * size))
+        {
+            out.texels.append(r); out.texels.append(g); out.texels.append(b); out.texels.append(a);
+        }
+        return out;
+    }
+}
+
+// A material's four maps, which may be of different sizes (one that is all one color can be a single texel).
+struct MaterialImage
+{
+    var albedo: Map;             // sRGB
+    var normal: Map;             // tangent space, 0.5 + 0.5 * n (y along the uv's v)
+    var detail: Map;             // height, roughness, metallic, occlusion
+    var emissive: Map;           // sRGB
+    var parallax: float32;       // how deep the height map reads (0: no parallax)
+    var uvScale: float32 = 1.0f;
+    var emission: float32;       // how bright the emissive map is
+    var flow: float32;           // how fast the normal map drifts, in textures a second (0: not at all; water)
+    var wetBelow: float32;       // a shore's waterline: wet below it (world height), over wetBand meters (0: dry)
+    var wetBand: float32;
+    var variation: float32;      // how much the albedo is varied at larger scales, against repeats (0 to 1: ground)
+    var cutout: bool;            // the albedo's alpha says where the surface is: none where it's below half (leaves)
+}
+
+// What a texel of a material is, before it becomes bytes.
+struct Texel
+{
+    var color: Vec3;
+    var height: float32;
+    var roughness: float32 = 0.8f;
+    var metallic: float32;
+    var occlusion: float32 = 1.0f;
+    var emission: Vec3;
+}
+
+// ---- noise
+
+def hash2(x: int64, y: int64, seed: int64) -> float32
+{
+    var h = (x * 374761393L + y * 668265263L + seed * 982451653L) & 0xFFFFFFFFL;
+    h = ((h ^ (h >> 13L)) * 1274126177L) & 0xFFFFFFFFL;
+    return ((h ^ (h >> 16L)) & 0xFFFFL) as float32 / 65535.0f;
+}
+
+def smooth(t: float32) -> float32 { return t * t * (3.0f - 2.0f * t); }
+
+// Value noise that tiles every `px` cells across and `py` down (so it stretches along whichever has fewer).
+def noiseXY(u: float32, v: float32, px: int64, py: int64, seed: int64) -> float32
+{
+    let x = u * px as float32;
+    let y = v * py as float32;
+    let xi = floorf(x) as int64;
+    let yi = floorf(y) as int64;
+    let fx = smooth(x - xi as float32);
+    let fy = smooth(y - yi as float32);
+    let wx = (i: int64) => ((i % px) + px) % px;
+    let wy = (i: int64) => ((i % py) + py) % py;
+    let a = hash2(wx(xi), wy(yi), seed);
+    let b = hash2(wx(xi + 1L), wy(yi), seed);
+    let c = hash2(wx(xi), wy(yi + 1L), seed);
+    let d = hash2(wx(xi + 1L), wy(yi + 1L), seed);
+    return lerpf(lerpf(a, b, fx), lerpf(c, d, fx), fy);
+}
+
+// Value noise that tiles every `period` cells.
+def noise(u: float32, v: float32, period: int64, seed: int64) -> float32 { return noiseXY(u, v, period, period, seed); }
+
+def fbm(u: float32, v: float32, period: int64, seed: int64) -> float32
+{
+    var sum = 0.0f;
+    var amplitude = 0.5f;
+    var p = period;
+    for (o in Range(5L))
+    {
+        sum += noise(u, v, p, seed + o) * amplitude;
+        amplitude *= 0.5f;
+        p *= 2L;
+    }
+    return sum;
+}
+
+// ---- Perlin noise (Perlin's improved noise, 2002, in two dimensions), for a dissolve's map (flame::scene's Dissolve)
+
+def fade(t: float32) -> float32 { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }
+
+// Gradient noise that tiles every `period` cells: each lattice point has a gradient pointing a way of its own, and
+// between them their slopes are blended. It is 0 on the lattice, and within about ±0.7.
+def perlin(u: float32, v: float32, period: int64, seed: int64) -> float32
+{
+    let x = u * period as float32;
+    let y = v * period as float32;
+    let xi = floorf(x) as int64;
+    let yi = floorf(y) as int64;
+    let fx = x - xi as float32;
+    let fy = y - yi as float32;
+    let slope = (i: int64, j: int64) => {
+        let a = hash2(((xi + i) % period + period) % period, ((yi + j) % period + period) % period, seed) * 2.0f * PI;
+        return cosf(a) * (fx - i as float32) + sinf(a) * (fy - j as float32);
+    };
+    let sx = fade(fx);
+    return lerpf(lerpf(slope(0L, 0L), slope(1L, 0L), sx), lerpf(slope(0L, 1L), slope(1L, 1L), sx), fade(fy));
+}
+
+// A map of Perlin noise, `size` texels square and tiling: `octaves` of it from `period` cells across, each twice as
+// fine and half as strong as the last, stretched to reach from 0 to 1. Most of it is near a half, and less the
+// further off, as with Flame's mask: a threshold rising steadily cuts away a few specks first, then most of it in a
+// rush (where the noise is flattest, so the band above the cut is widest), then the last few pieces.
+def perlinMap(size: int64, period: int64, octaves: int64, seed: int64) -> List<float32>
+{
+    var values = List<float32>::withCapacity(size * size);
+    for (y in Range(size))
+    {
+        for (x in Range(size))
+        {
+            let u = (x as float32 + 0.5f) / size as float32;
+            let v = (y as float32 + 0.5f) / size as float32;
+            var sum = 0.0f;
+            var amplitude = 1.0f;
+            var p = period;
+            for (o in Range(octaves))
+            {
+                sum += perlin(u, v, p, seed + o) * amplitude;
+                amplitude *= 0.5f;
+                p *= 2L;
+            }
+            values.append(sum);
+        }
+    }
+    var lo = 1e30f;
+    var hi = -1e30f;
+    for (n in values)
+    {
+        lo = minf(lo, n);
+        hi = maxf(hi, n);
+    }
+    let span = maxf(hi - lo, 1e-6f);
+    for (i in Range(values.len())) { values[i] = (values[i] - lo) / span; }
+    return values;
+}
+
+// A dissolve's noise as a material (Dissolve.noise): a Perlin map in its detail map's red channel, where the renderer
+// reads it, and plain other maps.
+def dissolveNoise(size: int64 = 512L, period: int64 = 6L, octaves: int64 = 3L, seed: int64 = 7L) -> MaterialImage
+{
+    var out: MaterialImage;
+    let noise = perlinMap(size, period, octaves, seed);
+    out.detail = Map{size, size, List<uint8>::withCapacity(size * size * 4L)};
+    for (n in noise)
+    {
+        out.detail.texels.append(byte(n));
+        out.detail.texels.append(byte(n));
+        out.detail.texels.append(byte(n));
+        out.detail.texels.append(byte(1.0f));
+    }
+    out.albedo = Map{1L, 1L, [byte(1.0f), byte(1.0f), byte(1.0f), byte(1.0f)]};
+    out.normal = Map{1L, 1L, [byte(0.5f), byte(0.5f), byte(1.0f), byte(1.0f)]};
+    out.emissive = Map{1L, 1L, [byte(0.0f), byte(0.0f), byte(0.0f), byte(1.0f)]};
+    return out;
+}
+
+def srgb(r: int32, g: int32, b: int32) -> Vec3 { return Vec3{r as float32 / 255.0f, g as float32 / 255.0f, b as float32 / 255.0f}; }
+
+// ---- surfaces
+
+// What a surface's maps show.
+enum Pattern
+{
+    Plain,      // one color, barely varying: plastics, paint, polished metal
+    Bricks,     // bricks in running bond with mortar (accent)
+    Ashlar,     // large cut stone blocks in courses, with mortar (accent)
+    Cobbles,    // rounded stones set in grout (accent)
+    Tiles,      // square tiles in two colors, checkered, with grout
+    Planks,     // boards with staggered ends and wood grain (accent: the darker grain)
+    Marble,     // veined stone (accent: the veins), in slabs when repeat > 1
+    Brushed,    // metal brushed along u
+    Weave,      // woven cloth (accent: the weft)
+    Grass,
+    Sand,       // rippled
+    Stucco,
+    Wood,       // a turned or carved piece: grain without boards
+    Stripes,    // glowing stripes (glow) across a dark body
+    Flakes,     // paint with metal flakes in it
+    Water       // waves of several sizes from several directions (give it a flow to set them moving)
+}
+
+// A material to make: its pattern, colors and how it meets light.
+struct Surface
+{
+    var pattern: Pattern;
+    var color: Vec3;                   // sRGB, as srgb() makes it
+    var accent: Vec3;                  // the pattern's second color: mortar, grout, veins, grain
+    var roughness: float32 = 0.6f;
+    var metallic: float32;
+    var glow: Vec3;                    // what lights up (sRGB): all of a Plain surface, the stripes of Stripes
+    var emission: float32;             // how brightly (0: not at all)
+    var parallax: float32;             // how deep the relief reads, by parallax occlusion mapping (0: flat)
+    var bump: float32 = 3.0f;          // how strongly the relief tilts the normals
+    var repeat: int64 = 8L;            // bricks, stones, tiles, boards or threads across the texture
+    var uvScale: float32 = 1.0f;       // how many times the texture repeats across the mesh's uv
+    var seed: int64 = 1L;
+    var flow: float32;                 // how fast the normal map drifts (textures a second), for water
+}
+
+// Cells of a running bond: `rows` courses of `cols` blocks, each course shifted by `shift(row)`. Gives the block's
+// column and row, and the distance to its nearest edge in units of a course's height.
+struct Block { var col: int64; var row: int64; var edge: float32; }
+
+def block(u: float32, v: float32, cols: int64, rows: int64, shift: float32) -> Block
+{
+    let y = v * rows as float32;
+    let row = floorf(y) as int64;
+    let x = u * cols as float32 + shift;
+    let col = floorf(x) as int64;
+    let fx = x - floorf(x);
+    let fy = y - floorf(y);
+    let aspect = rows as float32 / cols as float32;
+    let edge = minf(minf(fx, 1.0f - fx) * aspect, minf(fy, 1.0f - fy));
+    return Block{((col % cols) + cols) % cols, ((row % rows) + rows) % rows, edge};
+}
+
+def bricks(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let rows = s.repeat;
+    let b = block(u, v, rows / 2L, rows, (floorf(v * rows as float32) as int64) % 2L == 1L ? 0.5f : 0.0f);
+    let gap = 0.06f;
+    let grain = fbm(u, v, 16L, s.seed);
+    if (b.edge < gap)
+    {
+        return Texel{s.accent * (0.8f + grain * 0.4f), 0.15f + grain * 0.1f, 0.95f, 0.0f, 0.7f};
+    }
+    let tint = hash2(b.col, b.row, s.seed);
+    let bevel = clampf((b.edge - gap) / 0.05f, 0.0f, 1.0f);
+    let color = s.color * (0.75f + tint * 0.35f) * (0.85f + grain * 0.3f);
+    return Texel{color, 0.55f + bevel * 0.35f + grain * 0.1f, clampf(s.roughness - grain * 0.2f, 0.0f, 1.0f), s.metallic,
+                 0.75f + bevel * 0.25f};
+}
+
+// Dressed stone: wide blocks in courses, each course shifted by a random amount, the faces lightly chiseled and
+// weathered darker in patches.
+def ashlar(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let rows = s.repeat;
+    let cols = rows * 2L / 3L > 0L ? rows * 2L / 3L : 1L;
+    let row = floorf(v * rows as float32) as int64;
+    let b = block(u, v, cols, rows, hash2(((row % rows) + rows) % rows, 0L, s.seed));
+    let gap = 0.035f;
+    let chisel = fbm(u, v, 64L, s.seed + 1L);
+    let weather = fbm(u, v, 4L, s.seed + 2L);
+    if (b.edge < gap)
+    {
+        return Texel{s.accent * (0.75f + chisel * 0.4f), 0.1f + chisel * 0.1f, 0.95f, 0.0f, 0.55f};
+    }
+    let tint = hash2(b.col, b.row, s.seed + 3L);
+    let bevel = smoothstepf(gap, gap + 0.12f, b.edge);
+    let tone = (0.84f + tint * 0.26f) * (0.92f + chisel * 0.14f) * (1.06f - smoothstepf(0.5f, 0.8f, weather) * 0.22f);
+    let color = mix3(s.color, s.color * Vec3{1.04f, 0.97f, 0.9f}, tint) * tone;
+    return Texel{color, 0.5f + bevel * 0.4f + chisel * 0.06f, clampf(s.roughness + (chisel - 0.5f) * 0.15f, 0.0f, 1.0f),
+                 s.metallic, 0.7f + bevel * 0.3f};
+}
+
+// The two nearest of a grid of jittered points (Worley noise), tiling every `count` cells: where the nearest is, and
+// how far the texel is from the edge between them.
+struct Cell { var id: int64; var edge: float32; var center: float32; }
+
+def cellAt(u: float32, v: float32, count: int64, seed: int64) -> Cell
+{
+    let x = u * count as float32;
+    let y = v * count as float32;
+    let xi = floorf(x) as int64;
+    let yi = floorf(y) as int64;
+    var first = 1e9f;
+    var second = 1e9f;
+    var id = 0L;
+    var fx = 0.0f;
+    var fy = 0.0f;
+    for (j in Range(-1L, 2L))
+    {
+        for (i in Range(-1L, 2L))
+        {
+            let cx = ((xi + i) % count + count) % count;
+            let cy = ((yi + j) % count + count) % count;
+            let px = (xi + i) as float32 + 0.15f + 0.7f * hash2(cx, cy, seed);
+            let py = (yi + j) as float32 + 0.15f + 0.7f * hash2(cx, cy, seed + 1L);
+            let d = sqrtf((px - x) * (px - x) + (py - y) * (py - y));
+            if (d < first) { second = first; first = d; id = cy * count + cx; fx = px; fy = py; }
+            else if (d < second) { second = d; }
+        }
+    }
+    return Cell{id, (second - first) * 0.5f, first};
+}
+
+def cobbles(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let c = cellAt(u, v, s.repeat, s.seed);
+    let grain = fbm(u, v, 32L, s.seed + 2L);
+    let gap = 0.05f;
+    if (c.edge < gap)
+    {
+        return Texel{s.accent * (0.7f + grain * 0.5f), 0.05f + grain * 0.1f, 1.0f, 0.0f, 0.45f};
+    }
+    let dome = sqrtf(smoothstepf(gap, 0.4f, c.edge));
+    let tint = hash2(c.id, 7L, s.seed);
+    let two = hash2(c.id, 9L, s.seed);
+    let color = mix3(s.color, s.accent * 1.6f, two * 0.5f) * (0.7f + tint * 0.45f) * (0.85f + grain * 0.3f);
+    // the tops are worn smooth
+    let roughness = clampf(s.roughness - dome * 0.25f + grain * 0.1f, 0.05f, 1.0f);
+    return Texel{color, 0.2f + dome * 0.7f + grain * 0.08f, roughness, s.metallic, 0.55f + dome * 0.45f};
+}
+
+def tiles(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let count = s.repeat;
+    let x = u * count as float32;
+    let y = v * count as float32;
+    let fx = x - floorf(x);
+    let fy = y - floorf(y);
+    let edge = minf(minf(fx, 1.0f - fx), minf(fy, 1.0f - fy));
+    let grain = fbm(u, v, 8L, s.seed);
+    let checker = ((floorf(x) as int64) + (floorf(y) as int64)) % 2L == 0L;
+    if (edge < 0.03f) { return Texel{srgb(70, 68, 64), 0.2f, 0.9f, 0.0f, 0.6f}; }
+    return Texel{(checker ? s.color : s.accent) * (0.9f + grain * 0.2f), 0.7f + grain * 0.05f,
+                 clampf(s.roughness - 0.15f + grain * 0.3f, 0.0f, 1.0f), s.metallic, 1.0f};
+}
+
+// Wood grain along u: growth rings, bent by noise, between the color and the accent.
+def grain(s: const Surface&, u: float32, v: float32, rings: float32, seed: int64) -> float32
+{
+    let bend = noiseXY(u, v, 2L, 16L, seed) * 2.5f + noiseXY(u, v, 8L, 64L, seed + 1L) * 0.4f;
+    return sinf((v * rings + bend) * PI * 2.0f) * 0.5f + 0.5f;
+}
+
+def planks(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let boards = s.repeat;
+    let y = v * boards as float32;
+    let row = ((floorf(y) as int64) % boards + boards) % boards;
+    let fy = y - floorf(y);
+    // two lengths of board across the texture, their ends staggered from row to row
+    let x = u * 2.0f + hash2(row, 0L, s.seed);
+    let col = (floorf(x) as int64) % 2L;
+    let fx = x - floorf(x);
+    let gap = fy < 0.035f || fy > 0.965f || fx < 0.004f || fx > 0.996f;
+    let tint = hash2(row, col, s.seed + 1L);
+    if (gap) { return Texel{s.accent * 0.35f, 0.1f, 0.9f, 0.0f, 0.5f}; }
+    let rings = grain(s, u + tint * 0.37f, v + tint, boards as float32 * 6.0f, s.seed + row * 2L + col);
+    let fine = noiseXY(u, v, 16L, 256L, s.seed + 5L);
+    let color = mix3(s.accent, s.color, rings * 0.65f + tint * 0.35f) * (0.86f + fine * 0.22f);
+    let edge = smoothstepf(0.035f, 0.09f, minf(fy, 1.0f - fy));
+    return Texel{color, 0.55f + edge * 0.3f + rings * 0.06f, clampf(s.roughness + (1.0f - rings) * 0.12f, 0.0f, 1.0f),
+                 s.metallic, 0.75f + edge * 0.25f};
+}
+
+def wood(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let rings = grain(s, u, v, 20.0f, s.seed);
+    return Texel{mix3(s.accent, s.color, rings), rings * 0.3f, clampf(s.roughness + (1.0f - rings) * 0.1f, 0.0f, 1.0f),
+                 s.metallic, 1.0f};
+}
+
+// Veins where a turbulent wave crosses zero; in slabs with fine joints when there are several across.
+def marble(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let turbulence = fbm(u, v, 3L, s.seed) * 5.0f;
+    let wave = absf(sinf(((u + v) * 2.0f + turbulence) * PI));
+    let vein = 1.0f - smoothstepf(0.0f, 0.12f, wave);
+    let faint = 1.0f - smoothstepf(0.0f, 0.04f, absf(sinf(((u - v) * 3.0f + fbm(u, v, 6L, s.seed + 1L) * 4.0f) * PI)));
+    let cloud = fbm(u, v, 8L, s.seed + 2L);
+    var color = mix3(s.color * (0.94f + cloud * 0.1f), s.accent, vein * 0.85f + faint * 0.35f);
+    var height = 0.6f;
+    var occlusion = 1.0f;
+    if (s.repeat > 1L)
+    {
+        let x = u * s.repeat as float32;
+        let y = v * s.repeat as float32;
+        let edge = minf(minf(x - floorf(x), 1.0f - (x - floorf(x))), minf(y - floorf(y), 1.0f - (y - floorf(y))));
+        if (edge < 0.012f) { color = s.accent * 0.6f; height = 0.45f; occlusion = 0.7f; }
+    }
+    return Texel{color, height, clampf(s.roughness + vein * 0.08f, 0.0f, 1.0f), s.metallic, occlusion};
+}
+
+def brushed(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let streaks = noiseXY(u, v, 2L, 256L, s.seed) * 0.6f + noiseXY(u, v, 8L, 512L, s.seed + 1L) * 0.4f;
+    return Texel{s.color * (0.92f + streaks * 0.1f), 0.5f + streaks * 0.04f,
+                 clampf(s.roughness + (streaks - 0.5f) * 0.15f, 0.0f, 1.0f), s.metallic, 1.0f};
+}
+
+// Threads over and under: along u where the warp is on top, along v where the weft is.
+def weave(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let n = s.repeat;
+    let x = u * n as float32;
+    let y = v * n as float32;
+    let warp = ((floorf(x) as int64) + (floorf(y) as int64)) % 2L == 0L;
+    let across = warp ? y - floorf(y) : x - floorf(x);
+    let profile = sinf(across * PI);
+    let fuzz = noise(u, v, n * 2L, s.seed);
+    let color = (warp ? s.color : s.accent) * (0.7f + profile * 0.35f) * (0.92f + fuzz * 0.16f);
+    return Texel{color, profile * 0.8f, clampf(s.roughness + fuzz * 0.05f, 0.0f, 1.0f), 0.0f, 0.7f + profile * 0.3f};
+}
+
+def flakes(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    let x = ((floorf(u * 1024.0f) as int64) % 1024L + 1024L) % 1024L;
+    let y = ((floorf(v * 1024.0f) as int64) % 1024L + 1024L) % 1024L;
+    let flake = hash2(x, y, s.seed);
+    let lit = flake > 0.9f ? (flake - 0.9f) * 10.0f : 0.0f;
+    let cloud = fbm(u, v, 4L, s.seed + 1L);
+    // a flake is a speck of metal the paint's color, brighter, and smoother than the paint round it
+    return Texel{s.color * (0.95f + cloud * 0.08f + lit * 0.8f), 0.5f + lit * 0.02f,
+                 clampf(s.roughness - lit * 0.1f, 0.0f, 1.0f), clampf(s.metallic + lit * 0.7f, 0.0f, 1.0f), 1.0f};
+}
+
+// Waves crossing: sines whose wave numbers are whole, so they tile, from several directions, the longer ones higher,
+// and a little noise on them. Dark and smooth: what water shows is mostly what it reflects.
+def water(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    var h = 0.0f;
+    var total = 0.0f;
+    for (i, k in enumerate([(3, 1), (-2, 3), (4, -3), (6, 5), (-9, 4), (11, 8), (-13, -10), (17, -6)]))
+    {
+        let amplitude = 1.0f / sqrtf((k.0 * k.0 + k.1 * k.1) as float32);
+        let phase = hash2(i, 0L, s.seed) * PI * 2.0f;
+        h += sinf((k.0 as float32 * u + k.1 as float32 * v) * PI * 2.0f + phase) * amplitude;
+        total += amplitude;
+    }
+    h = h / total * 0.5f + 0.5f;
+    let chop = fbm(u, v, 16L, s.seed + 1L);
+    let height = clampf(h * 0.85f + chop * 0.15f, 0.0f, 1.0f);
+    return Texel{s.color * (0.92f + height * 0.16f), height, s.roughness, 0.0f, 1.0f};
+}
+
+// The texel at (u, v), both 0 to 1, of a surface.
+def texelOf(s: const Surface&, u: float32, v: float32) -> Texel
+{
+    match s.pattern
+    {
+        Pattern::Bricks => { return bricks(s, u, v); }
+        Pattern::Ashlar => { return ashlar(s, u, v); }
+        Pattern::Cobbles => { return cobbles(s, u, v); }
+        Pattern::Tiles => { return tiles(s, u, v); }
+        Pattern::Planks => { return planks(s, u, v); }
+        Pattern::Wood => { return wood(s, u, v); }
+        Pattern::Marble => { return marble(s, u, v); }
+        Pattern::Brushed => { return brushed(s, u, v); }
+        Pattern::Weave => { return weave(s, u, v); }
+        Pattern::Flakes => { return flakes(s, u, v); }
+        Pattern::Water => { return water(s, u, v); }
+        Pattern::Grass =>
+        {
+            let g = fbm(u, v, 8L, s.seed);
+            let blades = noise(u, v, 128L, s.seed + 1L);
+            return Texel{mix3(s.color, s.accent, g) * (0.75f + blades * 0.4f), g * 0.5f + blades * 0.3f,
+                         s.roughness, 0.0f, 0.8f + blades * 0.2f};
+        }
+        Pattern::Sand =>
+        {
+            let ripple = sinf((v * 18.0f + fbm(u, v, 4L, s.seed) * 3.0f) * PI * 2.0f) * 0.5f + 0.5f;
+            let g = fbm(u, v, 32L, s.seed + 1L);
+            return Texel{mix3(s.color, s.accent, ripple * 0.6f + g * 0.4f), ripple * 0.6f + g * 0.3f, s.roughness, 0.0f, 1.0f};
+        }
+        Pattern::Stucco =>
+        {
+            let g = fbm(u, v, 16L, s.seed);
+            return Texel{s.color * (0.88f + g * 0.2f), g, s.roughness, 0.0f, 0.9f + g * 0.1f};
+        }
+        Pattern::Stripes =>
+        {
+            let on = sinf(v * PI * (s.repeat * 2L) as float32) > 0.6f ? 1.0f : 0.0f;
+            return Texel{s.color, 0.5f, s.roughness, s.metallic, 1.0f, s.glow * on};
+        }
+        _ =>
+        {
+            let g = fbm(u, v, 4L, s.seed);
+            return Texel{s.color * (0.96f + g * 0.08f), 0.5f, clampf(s.roughness * (0.95f + g * 0.1f), 0.0f, 1.0f),
+                         s.metallic, 1.0f, s.glow};
+        }
+    }
+}
+
+// The surface standing in for a level's material, chosen by words in its name (materials/brick_material.flmt...).
+def surfaceOf(name: const String&) -> Surface
+{
+    let n = name.lower();
+    if (n.contains("blue_brick"))
+    {
+        return Surface{pattern: Pattern::Bricks, color: srgb(70, 96, 140), accent: srgb(180, 178, 170), roughness: 0.85f,
+                       parallax: 0.04f, repeat: 16L, seed: 7L};
+    }
+    if (n.contains("brick"))
+    {
+        return Surface{pattern: Pattern::Bricks, color: srgb(150, 64, 42), accent: srgb(190, 184, 170), roughness: 0.85f,
+                       parallax: 0.04f, repeat: 16L, seed: 3L};
+    }
+    if (n.contains("grass"))
+    {
+        return Surface{pattern: Pattern::Grass, color: srgb(52, 92, 30), accent: srgb(110, 140, 52), roughness: 0.95f,
+                       uvScale: 6.0f, seed: 11L};
+    }
+    if (n.contains("stucco") || n.contains("plaster"))
+    {
+        return Surface{pattern: Pattern::Stucco, color: srgb(214, 200, 176), roughness: 0.9f, seed: 21L};
+    }
+    if (n.contains("desert") || n.contains("sand"))
+    {
+        return Surface{pattern: Pattern::Sand, color: srgb(196, 160, 112), accent: srgb(222, 190, 140), roughness: 0.92f,
+                       uvScale: 6.0f, seed: 31L};
+    }
+    if (n.contains("gold")) { return Surface{color: srgb(255, 196, 86), roughness: 0.28f, metallic: 1.0f, seed: 41L}; }
+    if (n.contains("steel") || n.contains("metal") || n.contains("chrome"))
+    {
+        return Surface{pattern: Pattern::Brushed, color: srgb(196, 198, 204), roughness: 0.34f, metallic: 1.0f, seed: 51L};
+    }
+    if (n.contains("copper")) { return Surface{color: srgb(214, 132, 90), roughness: 0.38f, metallic: 1.0f, seed: 61L}; }
+    if (n.contains("wood"))
+    {
+        return Surface{pattern: Pattern::Wood, color: srgb(166, 110, 64), accent: srgb(120, 72, 38), roughness: 0.65f, seed: 71L};
+    }
+    if (n.contains("cloth") || n.contains("fabric"))
+    {
+        return Surface{pattern: Pattern::Weave, color: srgb(120, 40, 46), accent: srgb(100, 34, 40), roughness: 0.95f,
+                       repeat: 64L};
+    }
+    if (n.contains("glow") || n.contains("emissive"))
+    {
+        return Surface{pattern: Pattern::Stripes, color: srgb(30, 30, 34), roughness: 0.4f, glow: srgb(90, 190, 255),
+                       emission: 1.5f, repeat: 8L};
+    }
+    if (n.contains("skin")) { return Surface{color: srgb(196, 146, 120), roughness: 0.6f, seed: 81L}; }
+    if (n.contains("rubber") || n.contains("dark")) { return Surface{color: srgb(40, 40, 44), roughness: 0.75f}; }
+    if (n.contains("white")) { return Surface{color: srgb(230, 228, 222), roughness: 0.45f}; }
+    // default, default2 and anything else: a tiled floor
+    return Surface{pattern: Pattern::Tiles, color: srgb(168, 164, 156), accent: srgb(132, 128, 122), roughness: 0.5f,
+                   repeat: 8L, seed: 91L};
+}
+
+def byte(x: float32) -> uint8 { return (clampf(x, 0.0f, 1.0f) * 255.0f + 0.5f) as uint8; }
+
+// (Colors are sRGB values throughout, as srgb() makes them, and go as they are into sRGB textures.)
+def pushColor(out: List<uint8>&, c: Vec3, a: float32)
+{
+    out.append(byte(c.x)); out.append(byte(c.y)); out.append(byte(c.z)); out.append(byte(a));
+}
+
+// The four maps of a surface, `size` texels square.
+def makeSurface(s: const Surface&, size: int64 = 256L) -> MaterialImage
+{
+    var out: MaterialImage;
+    for (m in [&out.albedo, &out.normal, &out.detail, &out.emissive])
+    {
+        m.width = size;
+        m.height = size;
+        m.texels = List<uint8>::withCapacity(size * size * 4L);
+    }
+    out.parallax = s.parallax;
+    out.uvScale = s.uvScale;
+    out.emission = s.emission;
+    out.flow = s.flow;
+    var texels: List<Texel>;
+    for (y in Range(size))
+    {
+        for (x in Range(size))
+        {
+            texels.append(texelOf(s, (x as float32 + 0.5f) / size as float32, (y as float32 + 0.5f) / size as float32));
+        }
+    }
+    let heightAt = (x: int64, y: int64) => texels[((y + size) % size) * size + (x + size) % size].height;
+    // (the relief's slope per texel, as if the texture were 256 texels across, whatever its size)
+    let strength = s.bump * size as float32 / 256.0f;
+    for (y in Range(size))
+    {
+        for (x in Range(size))
+        {
+            let t = texels[y * size + x];
+            pushColor(out.albedo.texels, t.color, 1.0f);
+            // the height's slope, as a normal leaning away from the rise (tangent space: x along u, y along v)
+            let du = (heightAt(x + 1L, y) - heightAt(x - 1L, y)) * strength;
+            let dv = (heightAt(x, y + 1L) - heightAt(x, y - 1L)) * strength;
+            let normal = normalize(Vec3{-du, -dv, 1.0f});
+            pushColor(out.normal.texels, normal * 0.5f + Vec3{0.5f, 0.5f, 0.5f}, 1.0f);
+            out.detail.texels.append(byte(t.height));
+            out.detail.texels.append(byte(t.roughness));
+            out.detail.texels.append(byte(t.metallic));
+            out.detail.texels.append(byte(t.occlusion));
+            pushColor(out.emissive.texels, t.emission, 1.0f);
+        }
+    }
+    return out;
+}
+
+// The stand-in for a level's material (see surfaceOf).
+def makeMaterial(name: const String&, size: int64 = 256L) -> MaterialImage { return makeSurface(surfaceOf(name), size); }
+
+test "Perlin noise is 0 on its lattice, tiles, and its map reaches from 0 to 1, most of it near a half"
+{
+    expect(absf(perlin(0.25f, 0.5f, 4L, 3L)) < 1e-6f);
+    expect(absf(perlin(0.3f, 0.7f, 4L, 3L) - perlin(1.3f, -0.3f, 4L, 3L)) < 1e-5f);
+    var lo = 1.0f;
+    var hi = -1.0f;
+    for (i in Range(1000L))
+    {
+        let n = perlin(i as float32 * 0.0137f, i as float32 * 0.0291f, 8L, 1L);
+        lo = minf(lo, n);
+        hi = maxf(hi, n);
+    }
+    expect(lo > -0.8f && hi < 0.8f && hi - lo > 0.6f);
+    let size = 64L;
+    let map = perlinMap(size, 4L, 4L, 5L);
+    // from 0 to 1, most of it in the middle half
+    var least = 1.0f;
+    var most = 0.0f;
+    var middle = 0L;
+    for (n in map)
+    {
+        least = minf(least, n);
+        most = maxf(most, n);
+        if (n > 0.25f && n < 0.75f) { middle++; }
+    }
+    expect(least == 0.0f && most == 1.0f && middle > size * size * 3L / 4L);
+    // across the map's seam, neighbors differ no more than neighbors elsewhere do, at most
+    var seam = 0.0f;
+    var inside = 0.0f;
+    for (y in Range(size))
+    {
+        seam = maxf(seam, absf(map[y * size] - map[y * size + size - 1L]));
+        inside = maxf(inside, absf(map[y * size + 1L] - map[y * size]));
+    }
+    expect(seam < inside * 1.5f + 0.02f);
+    let m = dissolveNoise(32L, 2L, 3L, 1L);
+    expect(m.detail.texels.len() == 32L * 32L * 4L && m.albedo.texels.len() == 4L);
+}
+
+test "a material's maps are all size by size texels"
+{
+    let m = makeMaterial("materials/brick_material.flmt", 32L);
+    for (map in [m.albedo, m.normal, m.detail, m.emissive])
+    {
+        expect(map.width == 32L && map.height == 32L);
+        expectEq(map.texels.len(), 32L * 32L * 4L);
+    }
+    expect(m.parallax > 0.0f);
+}
+
+test "names choose the material: gold is metal, grass isn't"
+{
+    expect(texelOf(surfaceOf("gold"), 0.3f, 0.3f).metallic > 0.5f);
+    expect(texelOf(surfaceOf("materials/grass.flmt"), 0.3f, 0.3f).metallic < 0.5f);
+}
+
+// How many of a grid of texels differ from the texel one texture over, to the right or below.
+def misfits(s: const Surface&, n: int64) -> int64
+{
+    var count = 0L;
+    let differ = (a: Texel, b: Texel) => absf(a.height - b.height) + length(a.color - b.color) > 0.02f;
+    for (j in Range(n))
+    {
+        for (i in Range(n))
+        {
+            let u = (i as float32 + 0.37f) / n as float32;
+            let v = (j as float32 + 0.61f) / n as float32;
+            let t = texelOf(s, u, v);
+            if (differ(t, texelOf(s, u + 1.0f, v)) || differ(t, texelOf(s, u, v + 1.0f))) { count += 1L; }
+        }
+    }
+    return count;
+}
+
+test "every pattern tiles: a texel matches the one a texture over (but for a few rounded across a cell's edge)"
+{
+    let patterns = [Pattern::Plain, Pattern::Bricks, Pattern::Ashlar, Pattern::Cobbles, Pattern::Tiles, Pattern::Planks,
+                    Pattern::Marble, Pattern::Brushed, Pattern::Weave, Pattern::Grass, Pattern::Sand, Pattern::Stucco,
+                    Pattern::Wood, Pattern::Stripes, Pattern::Flakes, Pattern::Water];
+    for (p in patterns)
+    {
+        let s = Surface{pattern: p, color: srgb(180, 150, 120), accent: srgb(60, 50, 40), repeat: 6L};
+        let bad = misfits(s, 40L);
+        if (bad > 16L) { eprint(f"pattern {p as int32}: {bad} of 1600 texels don't match the next texture's"); }
+        expect(bad <= 16L);
+    }
+}
+
+test "cobbles are high in the middle of a stone and low in the grout"
+{
+    let s = Surface{pattern: Pattern::Cobbles, color: srgb(150, 150, 150), accent: srgb(60, 60, 60), repeat: 4L};
+    var lo = 1.0f;
+    var hi = 0.0f;
+    for (i in Range(64L))
+    {
+        let h = texelOf(s, i as float32 / 64.0f, 0.37f).height;
+        lo = minf(lo, h);
+        hi = maxf(hi, h);
+    }
+    expect(lo < 0.2f && hi > 0.8f);
+}
+
+test "a plain surface keeps its roughness and metal, and glows if asked"
+{
+    let s = Surface{color: srgb(200, 40, 40), roughness: 0.2f, metallic: 1.0f, glow: srgb(255, 128, 0), emission: 2.0f};
+    let t = texelOf(s, 0.5f, 0.5f);
+    expect(absf(t.roughness - 0.2f) < 0.02f && t.metallic == 1.0f && t.emission.x > 0.9f);
+    expectEq(makeSurface(s, 8L).emission, 2.0f);
+}
+
+test "flat height gives a normal map pointing straight out"
+{
+    let m = makeMaterial("white", 8L);
+    expectEq(m.normal.texels[0] as int32, 128);
+    expectEq(m.normal.texels[2] as int32, 255);
+}

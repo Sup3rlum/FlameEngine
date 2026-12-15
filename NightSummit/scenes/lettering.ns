@@ -1,0 +1,499 @@
+// scenes::lettering - the words on the Seoul alley's signs, drawn as strokes. Hangul is built as it is written, a
+// syllable at a time from its letters (jamo): its first consonant, its vowel and perhaps a final consonant, each in
+// its place in the syllable's square, which the vowel's shape decides (a tall vowel stands to the right of the
+// consonant, a flat one lies under it, and a final consonant sits at the bottom). Latin capitals and digits are a
+// plain stroke font beside them. A text becomes lines (polylines, y down, a syllable 1 tall): neon tubes are bent
+// along them, and lit boxes' faces have them painted on.
+
+import std::string;
+import std::collections;
+import flame::math;
+import flame::content;
+import flame::materials;
+import flame::gltf;
+
+// A text's strokes, and the box they fill (from 0, 0; y down).
+struct Lettering
+{
+    var lines: List<List<Vec2>>;
+    var width: float32;
+    var height: float32;
+}
+
+// ---- the strokes of each letter, in a unit box (y down)
+
+// A polyline from pairs of coordinates.
+def pl(c: const List<float32>&) -> List<Vec2>
+{
+    var out: List<Vec2>;
+    for (i in Range(c.len() / 2L)) { out.append(Vec2{c[2L * i], c[2L * i + 1L]}); }
+    return out;
+}
+
+// An ellipse, closed.
+def ring(cx: float32, cy: float32, rx: float32, ry: float32, n: int64 = 20L) -> List<Vec2>
+{
+    var out: List<Vec2>;
+    for (i in Range(n + 1L))
+    {
+        let a = 2.0f * PI * i as float32 / n as float32;
+        out.append(Vec2{cx + rx * sinf(a), cy - ry * cosf(a)});
+    }
+    return out;
+}
+
+// The strokes moved into the box from (x0, y0) to (x1, y1).
+def into(strokes: const List<List<Vec2>>&, x0: float32, y0: float32, x1: float32, y1: float32) -> List<List<Vec2>>
+{
+    var out: List<List<Vec2>>;
+    for (s in strokes)
+    {
+        var line: List<Vec2>;
+        for (p in s) { line.append(Vec2{x0 + p.x * (x1 - x0), y0 + p.y * (y1 - y0)}); }
+        out.append(line);
+    }
+    return out;
+}
+
+def joined(a: List<List<Vec2>>, b: const List<List<Vec2>>&) -> List<List<Vec2>>
+{
+    var out = a;
+    for (s in b) { out.append(s); }
+    return out;
+}
+
+// Two of a consonant side by side (ㄲ ㄸ ㅃ ㅆ ㅉ).
+def doubled(single: const List<List<Vec2>>&) -> List<List<Vec2>>
+{
+    return joined(into(single, 0.0f, 0.0f, 0.52f, 1.0f), into(single, 0.48f, 0.0f, 1.0f, 1.0f));
+}
+
+// The consonants, in the order of the syllables' first consonants (ㄱ ㄲ ㄴ ㄷ ㄸ ㄹ ㅁ ㅂ ㅃ ㅅ ㅆ ㅇ ㅈ ㅉ ㅊ ㅋ ㅌ ㅍ ㅎ).
+def consonant(i: int64) -> List<List<Vec2>>
+{
+    let g = [pl([0.15f, 0.2f, 0.82f, 0.2f, 0.8f, 0.58f, 0.62f, 0.9f])];
+    let d = [pl([0.85f, 0.16f, 0.18f, 0.16f, 0.18f, 0.84f, 0.88f, 0.84f])];
+    let b = [pl([0.18f, 0.1f, 0.18f, 0.88f, 0.82f, 0.88f, 0.82f, 0.1f]), pl([0.18f, 0.48f, 0.82f, 0.48f])];
+    let s = [pl([0.52f, 0.1f, 0.1f, 0.9f]), pl([0.47f, 0.42f, 0.9f, 0.9f])];
+    let j = [pl([0.14f, 0.16f, 0.86f, 0.16f]), pl([0.52f, 0.16f, 0.12f, 0.9f]), pl([0.47f, 0.5f, 0.9f, 0.9f])];
+    if (i == 0L) { return g; }
+    if (i == 1L) { return doubled(g); }
+    if (i == 2L) { return [pl([0.18f, 0.12f, 0.18f, 0.82f, 0.88f, 0.82f])]; }
+    if (i == 3L) { return d; }
+    if (i == 4L) { return doubled(d); }
+    if (i == 5L) { return [pl([0.15f, 0.12f, 0.82f, 0.12f, 0.82f, 0.48f, 0.18f, 0.48f, 0.18f, 0.86f, 0.88f, 0.86f])]; }
+    if (i == 6L) { return [pl([0.18f, 0.15f, 0.82f, 0.15f, 0.82f, 0.85f, 0.18f, 0.85f, 0.18f, 0.15f])]; }
+    if (i == 7L) { return b; }
+    if (i == 8L) { return doubled(b); }
+    if (i == 9L) { return s; }
+    if (i == 10L) { return doubled(s); }
+    if (i == 11L) { return [ring(0.5f, 0.5f, 0.36f, 0.38f)]; }
+    if (i == 12L) { return j; }
+    if (i == 13L) { return doubled(j); }
+    if (i == 14L)
+    {
+        return [pl([0.5f, 0.0f, 0.5f, 0.14f]), pl([0.14f, 0.26f, 0.86f, 0.26f]), pl([0.52f, 0.26f, 0.12f, 0.94f]),
+                pl([0.47f, 0.56f, 0.9f, 0.94f])];
+    }
+    if (i == 15L) { return [pl([0.15f, 0.2f, 0.82f, 0.2f, 0.8f, 0.58f, 0.62f, 0.9f]), pl([0.2f, 0.52f, 0.8f, 0.52f])]; }
+    if (i == 16L) { return [pl([0.85f, 0.15f, 0.18f, 0.15f, 0.18f, 0.85f, 0.88f, 0.85f]), pl([0.18f, 0.5f, 0.8f, 0.5f])]; }
+    if (i == 17L)
+    {
+        return [pl([0.1f, 0.16f, 0.9f, 0.16f]), pl([0.1f, 0.84f, 0.9f, 0.84f]), pl([0.34f, 0.16f, 0.36f, 0.84f]),
+                pl([0.66f, 0.16f, 0.64f, 0.84f])];
+    }
+    return [pl([0.5f, 0.0f, 0.5f, 0.13f]), pl([0.16f, 0.24f, 0.84f, 0.24f]), ring(0.5f, 0.63f, 0.28f, 0.26f)];
+}
+
+// The final consonants (ㄱ ㄲ ㄳ ㄴ ㄵ ㄶ ㄷ ㄹ ㄺ ㄻ ㄼ ㄽ ㄾ ㄿ ㅀ ㅁ ㅂ ㅄ ㅅ ㅆ ㅇ ㅈ ㅊ ㅋ ㅌ ㅍ ㅎ, from 1): as
+// first consonants, a pair of them side by side.
+def final(i: int64) -> List<List<Vec2>>
+{
+    // each final, as one or two first consonants
+    let firsts = [[0L], [1L], [0L, 9L], [2L], [2L, 12L], [2L, 18L], [3L], [5L], [5L, 0L], [5L, 6L], [5L, 7L], [5L, 9L],
+                  [5L, 16L], [5L, 17L], [5L, 18L], [6L], [7L], [7L, 9L], [9L], [10L], [11L], [12L], [14L], [15L], [16L],
+                  [17L], [18L]];
+    let parts = firsts[i - 1L];
+    if (parts.len() == 1L) { return consonant(parts[0]); }
+    return joined(into(consonant(parts[0]), 0.0f, 0.0f, 0.52f, 1.0f), into(consonant(parts[1]), 0.48f, 0.0f, 1.0f, 1.0f));
+}
+
+// The vowels, in the order of the syllables' (ㅏ ㅐ ㅑ ㅒ ㅓ ㅔ ㅕ ㅖ ㅗ ㅘ ㅙ ㅚ ㅛ ㅜ ㅝ ㅞ ㅟ ㅠ ㅡ ㅢ ㅣ): a tall one in a
+// tall box, a flat one in a wide box.
+def tallVowel(i: int64) -> List<List<Vec2>>
+{
+    if (i == 0L) { return [pl([0.4f, 0.0f, 0.4f, 1.0f]), pl([0.4f, 0.5f, 0.85f, 0.5f])]; }
+    if (i == 1L) { return [pl([0.3f, 0.0f, 0.3f, 1.0f]), pl([0.3f, 0.5f, 0.6f, 0.5f]), pl([0.78f, 0.0f, 0.78f, 1.0f])]; }
+    if (i == 2L) { return [pl([0.4f, 0.0f, 0.4f, 1.0f]), pl([0.4f, 0.36f, 0.85f, 0.36f]), pl([0.4f, 0.64f, 0.85f, 0.64f])]; }
+    if (i == 3L)
+    {
+        return [pl([0.3f, 0.0f, 0.3f, 1.0f]), pl([0.3f, 0.36f, 0.6f, 0.36f]), pl([0.3f, 0.64f, 0.6f, 0.64f]),
+                pl([0.78f, 0.0f, 0.78f, 1.0f])];
+    }
+    if (i == 4L) { return [pl([0.62f, 0.0f, 0.62f, 1.0f]), pl([0.15f, 0.5f, 0.62f, 0.5f])]; }
+    if (i == 5L) { return [pl([0.1f, 0.5f, 0.42f, 0.5f]), pl([0.44f, 0.0f, 0.44f, 1.0f]), pl([0.8f, 0.0f, 0.8f, 1.0f])]; }
+    if (i == 6L) { return [pl([0.62f, 0.0f, 0.62f, 1.0f]), pl([0.15f, 0.36f, 0.62f, 0.36f]), pl([0.15f, 0.64f, 0.62f, 0.64f])]; }
+    if (i == 7L)
+    {
+        return [pl([0.1f, 0.36f, 0.42f, 0.36f]), pl([0.1f, 0.64f, 0.42f, 0.64f]), pl([0.44f, 0.0f, 0.44f, 1.0f]),
+                pl([0.8f, 0.0f, 0.8f, 1.0f])];
+    }
+    return [pl([0.5f, 0.0f, 0.5f, 1.0f])];      // ㅣ
+}
+
+def flatVowel(i: int64) -> List<List<Vec2>>
+{
+    if (i == 8L) { return [pl([0.5f, 0.25f, 0.5f, 0.65f]), pl([0.0f, 0.65f, 1.0f, 0.65f])]; }                // ㅗ
+    if (i == 12L) { return [pl([0.35f, 0.25f, 0.35f, 0.65f]), pl([0.65f, 0.25f, 0.65f, 0.65f]), pl([0.0f, 0.65f, 1.0f, 0.65f])]; }
+    if (i == 13L) { return [pl([0.0f, 0.38f, 1.0f, 0.38f]), pl([0.5f, 0.38f, 0.5f, 0.88f])]; }               // ㅜ
+    if (i == 17L) { return [pl([0.0f, 0.38f, 1.0f, 0.38f]), pl([0.35f, 0.38f, 0.35f, 0.88f]), pl([0.65f, 0.38f, 0.65f, 0.88f])]; }
+    return [pl([0.0f, 0.5f, 1.0f, 0.5f])];      // ㅡ
+}
+
+// How a vowel stands: 0 tall (to the right), 1 flat (underneath), 2 both (a flat one under, a tall one right of it);
+// and for both, which flat and which tall.
+def vowelShape(i: int64) -> (int64, int64, int64)
+{
+    if (i <= 7L || i == 20L) { return (0L, -1L, i); }
+    if (i == 8L || i == 12L || i == 13L || i == 17L || i == 18L) { return (1L, i, -1L); }
+    if (i == 9L) { return (2L, 8L, 0L); }       // ㅘ
+    if (i == 10L) { return (2L, 8L, 1L); }      // ㅙ
+    if (i == 11L) { return (2L, 8L, 20L); }     // ㅚ
+    if (i == 14L) { return (2L, 13L, 4L); }     // ㅝ
+    if (i == 15L) { return (2L, 13L, 5L); }     // ㅞ
+    if (i == 16L) { return (2L, 13L, 20L); }    // ㅟ
+    return (2L, 18L, 20L);                      // ㅢ
+}
+
+// A Hangul syllable (its code point less 0xAC00) in a unit square.
+def syllable(code: int64) -> List<List<Vec2>>
+{
+    let first = code / (21L * 28L);
+    let vowel = (code / 28L) % 21L;
+    let last = code % 28L;
+    let (shape, flat, tall) = vowelShape(vowel);
+    let c = consonant(first);
+    var out: List<List<Vec2>>;
+    if (shape == 0L)
+    {
+        if (last == 0L) { out = joined(into(c, 0.04f, 0.12f, 0.58f, 0.88f), into(tallVowel(tall), 0.55f, 0.0f, 0.98f, 1.0f)); }
+        else
+        {
+            out = joined(into(c, 0.04f, 0.04f, 0.56f, 0.5f), into(tallVowel(tall), 0.55f, 0.0f, 0.98f, 0.6f));
+            out = joined(out, into(final(last), 0.14f, 0.64f, 0.86f, 0.98f));
+        }
+    }
+    else if (shape == 1L)
+    {
+        if (last == 0L) { out = joined(into(c, 0.2f, 0.02f, 0.8f, 0.52f), into(flatVowel(flat), 0.02f, 0.38f, 0.98f, 0.98f)); }
+        else
+        {
+            out = joined(into(c, 0.22f, 0.02f, 0.78f, 0.36f), into(flatVowel(flat), 0.04f, 0.3f, 0.96f, 0.62f));
+            out = joined(out, into(final(last), 0.18f, 0.64f, 0.82f, 0.98f));
+        }
+    }
+    else
+    {
+        if (last == 0L)
+        {
+            out = joined(into(c, 0.04f, 0.04f, 0.56f, 0.48f), into(flatVowel(flat), 0.02f, 0.36f, 0.7f, 0.98f));
+            out = joined(out, into(tallVowel(tall), 0.62f, 0.0f, 0.98f, 1.0f));
+        }
+        else
+        {
+            out = joined(into(c, 0.04f, 0.02f, 0.52f, 0.34f), into(flatVowel(flat), 0.02f, 0.24f, 0.68f, 0.6f));
+            out = joined(out, into(tallVowel(tall), 0.6f, 0.0f, 0.98f, 0.62f));
+            out = joined(out, into(final(last), 0.16f, 0.66f, 0.84f, 0.98f));
+        }
+    }
+    return out;
+}
+
+// A Latin capital, a digit or one of a few signs, in a box 0.6 wide and 1 tall (none for what it doesn't know).
+def latin(c: int64) -> List<List<Vec2>>
+{
+    let bowl = [0.58f, 0.15f, 0.45f, 0.02f, 0.15f, 0.02f, 0.02f, 0.18f, 0.02f, 0.82f, 0.15f, 0.98f, 0.45f, 0.98f, 0.58f, 0.85f];
+    if (c == 65L) { return [pl([0.0f, 1.0f, 0.3f, 0.0f, 0.6f, 1.0f]), pl([0.12f, 0.62f, 0.48f, 0.62f])]; }
+    if (c == 66L)
+    {
+        return [pl([0.0f, 0.5f, 0.42f, 0.5f, 0.58f, 0.64f, 0.58f, 0.86f, 0.42f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.38f, 0.0f,
+                    0.52f, 0.13f, 0.52f, 0.37f, 0.38f, 0.5f])];
+    }
+    if (c == 67L) { return [pl(bowl)]; }
+    if (c == 68L) { return [pl([0.0f, 0.0f, 0.0f, 1.0f, 0.32f, 1.0f, 0.58f, 0.76f, 0.58f, 0.24f, 0.32f, 0.0f, 0.0f, 0.0f])]; }
+    if (c == 69L) { return [pl([0.58f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.58f, 1.0f]), pl([0.0f, 0.5f, 0.45f, 0.5f])]; }
+    if (c == 70L) { return [pl([0.58f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f]), pl([0.0f, 0.5f, 0.45f, 0.5f])]; }
+    if (c == 71L) { return [pl(bowl), pl([0.58f, 0.85f, 0.58f, 0.56f, 0.32f, 0.56f])]; }
+    if (c == 72L) { return [pl([0.0f, 0.0f, 0.0f, 1.0f]), pl([0.58f, 0.0f, 0.58f, 1.0f]), pl([0.0f, 0.5f, 0.58f, 0.5f])]; }
+    if (c == 73L) { return [pl([0.3f, 0.0f, 0.3f, 1.0f]), pl([0.12f, 0.0f, 0.48f, 0.0f]), pl([0.12f, 1.0f, 0.48f, 1.0f])]; }
+    if (c == 75L) { return [pl([0.0f, 0.0f, 0.0f, 1.0f]), pl([0.58f, 0.0f, 0.0f, 0.62f]), pl([0.2f, 0.46f, 0.58f, 1.0f])]; }
+    if (c == 76L) { return [pl([0.0f, 0.0f, 0.0f, 1.0f, 0.55f, 1.0f])]; }
+    if (c == 77L) { return [pl([0.0f, 1.0f, 0.0f, 0.0f, 0.3f, 0.6f, 0.6f, 0.0f, 0.6f, 1.0f])]; }
+    if (c == 78L) { return [pl([0.0f, 1.0f, 0.0f, 0.0f, 0.58f, 1.0f, 0.58f, 0.0f])]; }
+    if (c == 79L || c == 48L) { return [ring(0.3f, 0.5f, 0.29f, 0.5f)]; }
+    if (c == 80L) { return [pl([0.0f, 1.0f, 0.0f, 0.0f, 0.42f, 0.0f, 0.58f, 0.15f, 0.58f, 0.37f, 0.42f, 0.52f, 0.0f, 0.52f])]; }
+    if (c == 82L)
+    {
+        return [pl([0.0f, 1.0f, 0.0f, 0.0f, 0.42f, 0.0f, 0.58f, 0.15f, 0.58f, 0.37f, 0.42f, 0.52f, 0.0f, 0.52f]),
+                pl([0.3f, 0.52f, 0.58f, 1.0f])];
+    }
+    if (c == 83L)
+    {
+        return [pl([0.58f, 0.12f, 0.45f, 0.0f, 0.13f, 0.0f, 0.0f, 0.13f, 0.0f, 0.37f, 0.13f, 0.5f, 0.45f, 0.5f, 0.58f, 0.63f,
+                    0.58f, 0.87f, 0.45f, 1.0f, 0.13f, 1.0f, 0.0f, 0.88f])];
+    }
+    if (c == 84L) { return [pl([0.0f, 0.0f, 0.6f, 0.0f]), pl([0.3f, 0.0f, 0.3f, 1.0f])]; }
+    if (c == 85L) { return [pl([0.0f, 0.0f, 0.0f, 0.82f, 0.15f, 1.0f, 0.43f, 1.0f, 0.58f, 0.82f, 0.58f, 0.0f])]; }
+    if (c == 86L) { return [pl([0.0f, 0.0f, 0.3f, 1.0f, 0.6f, 0.0f])]; }
+    if (c == 87L) { return [pl([0.0f, 0.0f, 0.15f, 1.0f, 0.3f, 0.4f, 0.45f, 1.0f, 0.6f, 0.0f])]; }
+    if (c == 89L) { return [pl([0.0f, 0.0f, 0.3f, 0.5f, 0.6f, 0.0f]), pl([0.3f, 0.5f, 0.3f, 1.0f])]; }
+    if (c == 90L) { return [pl([0.0f, 0.0f, 0.6f, 0.0f, 0.0f, 1.0f, 0.6f, 1.0f])]; }
+    if (c == 49L) { return [pl([0.12f, 0.2f, 0.34f, 0.0f, 0.34f, 1.0f]), pl([0.1f, 1.0f, 0.58f, 1.0f])]; }
+    if (c == 50L) { return [pl([0.02f, 0.2f, 0.15f, 0.02f, 0.45f, 0.02f, 0.58f, 0.18f, 0.58f, 0.38f, 0.0f, 1.0f, 0.6f, 1.0f])]; }
+    if (c == 51L)
+    {
+        return [pl([0.02f, 0.1f, 0.15f, 0.0f, 0.45f, 0.0f, 0.58f, 0.13f, 0.58f, 0.37f, 0.45f, 0.5f, 0.2f, 0.5f]),
+                pl([0.45f, 0.5f, 0.58f, 0.63f, 0.58f, 0.87f, 0.45f, 1.0f, 0.15f, 1.0f, 0.02f, 0.9f])];
+    }
+    if (c == 52L) { return [pl([0.45f, 1.0f, 0.45f, 0.0f, 0.0f, 0.7f, 0.62f, 0.7f])]; }
+    if (c == 53L) { return [pl([0.58f, 0.0f, 0.05f, 0.0f, 0.02f, 0.45f, 0.4f, 0.42f, 0.58f, 0.58f, 0.58f, 0.85f, 0.42f, 1.0f, 0.12f, 1.0f, 0.0f, 0.9f])]; }
+    if (c == 54L)
+    {
+        return [pl([0.55f, 0.05f, 0.4f, 0.0f, 0.2f, 0.0f, 0.02f, 0.25f, 0.02f, 0.8f, 0.18f, 1.0f, 0.42f, 1.0f, 0.58f, 0.82f,
+                    0.58f, 0.6f, 0.42f, 0.45f, 0.15f, 0.45f, 0.02f, 0.6f])];
+    }
+    if (c == 55L) { return [pl([0.0f, 0.0f, 0.6f, 0.0f, 0.22f, 1.0f])]; }
+    if (c == 56L) { return [ring(0.3f, 0.26f, 0.24f, 0.25f), ring(0.3f, 0.74f, 0.28f, 0.26f)]; }
+    if (c == 57L)
+    {
+        return [pl([0.05f, 0.95f, 0.2f, 1.0f, 0.4f, 1.0f, 0.58f, 0.75f, 0.58f, 0.2f, 0.42f, 0.0f, 0.18f, 0.0f, 0.02f, 0.18f,
+                    0.02f, 0.4f, 0.18f, 0.55f, 0.45f, 0.55f, 0.58f, 0.4f])];
+    }
+    if (c == 45L) { return [pl([0.1f, 0.5f, 0.5f, 0.5f])]; }
+    if (c == 0x2665L)       // ♥
+    {
+        return [pl([0.5f, 0.98f, 0.08f, 0.52f, 0.0f, 0.3f, 0.06f, 0.1f, 0.24f, 0.02f, 0.4f, 0.08f, 0.5f, 0.24f,
+                    0.6f, 0.08f, 0.76f, 0.02f, 0.94f, 0.1f, 1.0f, 0.3f, 0.92f, 0.52f, 0.5f, 0.98f])];
+    }
+    return List<List<Vec2>>();
+}
+
+// ---- a text
+
+// The code points of UTF-8 text.
+def codePoints(text: const String&) -> List<int64>
+{
+    let p = text.cstr() as uint8*;
+    var out: List<int64>;
+    var i = 0L;
+    while (i < text.len())
+    {
+        let b = p[i] as int64;
+        if (b < 0x80L) { out.append(b); i += 1L; }
+        else if (b < 0xE0L) { out.append(((b & 0x1FL) << 6L) | ((p[i + 1L] as int64) & 0x3FL)); i += 2L; }
+        else if (b < 0xF0L)
+        {
+            out.append(((b & 0x0FL) << 12L) | (((p[i + 1L] as int64) & 0x3FL) << 6L) | ((p[i + 2L] as int64) & 0x3FL));
+            i += 3L;
+        }
+        else { i += 4L; }
+    }
+    return out;
+}
+
+// A text's strokes: a Hangul syllable 1 square, a Latin capital or digit 0.6 by 1 (a little shorter, as Hangul
+// looks bigger), a space 0.4, a little between; along a line, or down a column (`vertical`, as tall signs have
+// it), each centered across it.
+def letter(text: const String&, vertical: bool = false) -> Lettering
+{
+    var out = Lettering{};
+    var at = 0.0f;
+    let gap = 0.14f;
+    for (c in codePoints(text))
+    {
+        if (c == 32L) { at += 0.4f; continue; }
+        let hangul = c >= 0xAC00L && c <= 0xD7A3L;
+        let heart = c == 0x2665L;
+        let strokes = hangul ? syllable(c - 0xAC00L) : latin(c);
+        let w = hangul || heart ? 1.0f : 0.6f;
+        let h = hangul || heart ? 1.0f : 0.86f;
+        // (Latin a little shorter, set on Hangul's baseline when along a line)
+        let placed = vertical ? into(strokes, (1.0f - w) * 0.5f, at + (1.0f - h) * 0.5f, (1.0f + w) * 0.5f, at + (1.0f + h) * 0.5f)
+                              : into(strokes, at, 1.0f - h, at + w, 1.0f);
+        for (s in placed) { out.lines.append(s); }
+        at += (vertical ? 1.0f : w) + gap;
+    }
+    at -= gap;
+    out.width = vertical ? 1.0f : at;
+    out.height = vertical ? at : 1.0f;
+    return out;
+}
+
+// ---- neon: tubes along the strokes
+
+// Tubes `radius` thick along the lettering's strokes, the lettering `size` tall per line of it, centered on the
+// origin in the xy plane (x right, y up), facing -z; on `mesh`, placed by `at`.
+def addNeon(mesh: MeshData&, l: const Lettering&, size: float32, radius: float32, at: const Mat4&)
+{
+    var tubes: MeshData;
+    let sides = 6L;
+    for (s in l.lines)
+    {
+        for (k in Range(s.len() - 1L))
+        {
+            let a = Vec3{(s[k].x - l.width * 0.5f) * size, (l.height * 0.5f - s[k].y) * size, 0.0f};
+            let b = Vec3{(s[k + 1L].x - l.width * 0.5f) * size, (l.height * 0.5f - s[k + 1L].y) * size, 0.0f};
+            let along = b - a;
+            if (length(along) < 1e-5f) { continue; }
+            let d = normalize(along);
+            // a little past each end, so that the tubes meet at the corners
+            let from = a - d * (radius * 0.7f);
+            let to = b + d * (radius * 0.7f);
+            let side = normalize(cross(d, Vec3{0.0f, 0.0f, 1.0f}));
+            let z = Vec3{0.0f, 0.0f, 1.0f};
+            let base = tubes.vertices.len() as uint32;
+            for (i in Range(sides + 1L))
+            {
+                let angle = 2.0f * PI * i as float32 / sides as float32;
+                let n = side * cosf(angle) + z * sinf(angle);
+                for (end in [from, to])
+                {
+                    let p = end + n * radius;
+                    tubes.vertices.append(StaticVertex{p, n, d, cross(n, d), Vec2{i as float32 / sides as float32, 0.0f}});
+                    tubes.bounds.enclose(p);
+                }
+            }
+            for (i in Range(sides))
+            {
+                let v = base + (i * 2L) as uint32;
+                for (o in [0u, 1u, 3u, 0u, 3u, 2u]) { tubes.indices.append(v + o); }
+            }
+        }
+    }
+    appendMesh(mesh, tubes, at);
+}
+
+// ---- lit boxes: the strokes painted on an image
+
+// An image `width` by `height` texels of `ground`, with the lettering painted on it in `ink`, strokes `weight` of
+// a line of it thick, filling the image but for `margin` of its height all round (and centered).
+def painted(l: const Lettering&, width: int64, height: int64, ground: Vec3, ink: Vec3, weight: float32,
+            margin: float32 = 0.15f) -> Map
+{
+    var out = filledMap(width, height, ground);
+    let m = margin * minf(width as float32, height as float32);    // (of the shorter side: a tall sign's, its width)
+    paintInto(out, l, m, m, width as float32 - 2.0f * m, height as float32 - 2.0f * m, ink, weight);
+    return out;
+}
+
+// An image all of one color (sRGB).
+def filledMap(width: int64, height: int64, color: Vec3) -> Map
+{
+    var out = Map{width, height};
+    out.texels = List<uint8>::withCapacity(width * height * 4L);
+    for (i in Range(width * height))
+    {
+        out.texels.append(srgbByte(fromSrgbF(color.x)));
+        out.texels.append(srgbByte(fromSrgbF(color.y)));
+        out.texels.append(srgbByte(fromSrgbF(color.z)));
+        out.texels.append(255 as uint8);
+    }
+    return out;
+}
+
+def fromSrgbF(c: float32) -> float32 { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
+
+// Paints the lettering into the box from (x, y), `w` by `h` texels, in `ink` (sRGB): as big as fits, centered.
+def paintInto(out: Map&, l: const Lettering&, x: float32, y: float32, w: float32, h: float32, ink: Vec3, weight: float32)
+{
+    let width = out.width;
+    let height = out.height;
+    let scale = minf(h / l.height, w / l.width);
+    let ox = x + (w - l.width * scale) * 0.5f;
+    let oy = y + (h - l.height * scale) * 0.5f;
+    let half = weight * scale * 0.5f;
+    let x0 = maxf(ox - half - 2.0f, 0.0f) as int64;
+    let y0 = maxf(oy - half - 2.0f, 0.0f) as int64;
+    let x1 = minf(ox + l.width * scale + half + 2.0f, width as float32) as int64;
+    let y1 = minf(oy + l.height * scale + half + 2.0f, height as float32) as int64;
+    if (x1 <= x0 || y1 <= y0) { return; }
+    let bw = x1 - x0;
+    var coverage = List<float32>::filled(0.0f, bw * (y1 - y0));
+    for (s in l.lines)
+    {
+        for (k in Range(s.len() - 1L))
+        {
+            let a = Vec2{ox + s[k].x * scale, oy + s[k].y * scale};
+            let b = Vec2{ox + s[k + 1L].x * scale, oy + s[k + 1L].y * scale};
+            let sx0 = maxf(minf(a.x, b.x) - half - 2.0f, x0 as float32) as int64;
+            let sx1 = minf(maxf(a.x, b.x) + half + 2.0f, (x1 - 1L) as float32) as int64;
+            let sy0 = maxf(minf(a.y, b.y) - half - 2.0f, y0 as float32) as int64;
+            let sy1 = minf(maxf(a.y, b.y) + half + 2.0f, (y1 - 1L) as float32) as int64;
+            let ab = b - a;
+            let len2 = maxf(ab.x * ab.x + ab.y * ab.y, 1e-6f);
+            for (py in Range(sy0, sy1 + 1L))
+            {
+                for (px in Range(sx0, sx1 + 1L))
+                {
+                    let p = Vec2{px as float32 + 0.5f, py as float32 + 0.5f};
+                    let ap = p - a;
+                    let t = clampf((ap.x * ab.x + ap.y * ab.y) / len2, 0.0f, 1.0f);
+                    let q = ap - ab * t;
+                    let c = clampf(half + 0.5f - sqrtf(q.x * q.x + q.y * q.y), 0.0f, 1.0f);
+                    let at = (py - y0) * bw + px - x0;
+                    if (c > coverage[at]) { coverage[at] = c; }
+                }
+            }
+        }
+    }
+    let inkLinear = Vec3{fromSrgbF(ink.x), fromSrgbF(ink.y), fromSrgbF(ink.z)};
+    for (py in Range(y0, y1))
+    {
+        for (px in Range(x0, x1))
+        {
+            let c = coverage[(py - y0) * bw + px - x0];
+            if (c <= 0.0f) { continue; }
+            let at = (py * width + px) * 4L;
+            for (k in Range(3L))
+            {
+                let under = fromSrgbF(out.texels[at + k] as float32 / 255.0f);
+                let inkK = k == 0L ? inkLinear.x : (k == 1L ? inkLinear.y : inkLinear.z);
+                out.texels[at + k] = srgbByte(under + (inkK - under) * c);
+            }
+        }
+    }
+}
+
+test "a syllable's letters go where its vowel puts them"
+{
+    // 가: ㄱ left of ㅏ; 고: ㄱ above ㅗ; 강: and ㅇ at the bottom
+    let ga = syllable(0L);
+    expect(ga[0][0].x < 0.6f && ga[1][0].x > 0.5f);
+    let go = syllable(8L * 28L);
+    expect(go[0][0].y < 0.5f && go[1][0].y > 0.4f);
+    let gang = syllable(21L);
+    var lowest = 0.0f;
+    for (p in gang[gang.len() - 1L]) { lowest = maxf(lowest, p.y); }
+    expect(gang.len() == 4L && lowest > 0.9f);       // (ㄱ, ㅏ's two strokes, ㅇ)
+}
+
+test "text decodes into syllables and letters, side by side or stacked"
+{
+    let codes = codePoints("치킨 24");
+    let expected = [0xCE58L, 0xD0A8L, 32L, 50L, 52L];
+    expect(codes.len() == 5L);
+    for (i in Range(5L)) { expect(codes[i] == expected[i]); }
+    let across = letter("치킨");
+    expect(near(across.width, 2.14f) && near(across.height, 1.0f));
+    let down = letter("치킨", true);
+    expect(near(down.width, 1.0f) && near(down.height, 2.14f));
+    // 치: ㅊ is four strokes, ㅣ one; 킨: ㅋ two, ㅣ one, ㄴ one
+    expect(across.lines.len() == 9L);
+}
+
+test "a painted sign has its ink where the strokes are, and its ground elsewhere"
+{
+    let m = painted(letter("-"), 64L, 32L, Vec3{1.0f, 0.0f, 0.0f}, Vec3{1.0f, 1.0f, 1.0f}, 0.2f);
+    let middle = (16L * 64L + 32L) * 4L;
+    expect(m.texels[middle + 1L] as int64 > 200L && m.texels[1L] as int64 == 0L);
+}

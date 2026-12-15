@@ -1,0 +1,412 @@
+// showcase - Flame's Showcase on the NightSummit port. Seven scenes, drawn by the deferred renderer, with the
+// first-person camera of Flame's PlayerScript:
+//
+//   alley    (the default) a back alley late in the afternoon, built from Poly Haven's models and textures: brick
+//            and plaster facades from two modular kits, a fire escape, drainpipes and ducts, bins, crates, a car under
+//            a cover, a fire in a barrel stove; wet cobbles, sidewalks and asphalt. Lamps over the doors, security
+//            lights and street lamps, and windows lit from inside, for the dusk and the night (--hour 20, or T).
+//   cove     a smugglers' cove in the late afternoon, from Poly Haven's Smuggler's Cove: photoscanned cliffs around a
+//            bay, a beach and a pier, a fort on the headland, three ships at anchor, cargo, lanterns (for the dusk),
+//            and ferns and grass on the land above, about 40 million triangles in all.
+//   seoul    a back lane in Seoul at night, after rain, built here: tiled and clad buildings of three to seven
+//            floors, their shops open and lit under light-box signs, tall signs up their corners and neon in their
+//            windows, all of it real Korean lettered stroke by stroke; a street-food tent, drum tables and plastic
+//            stools, concrete poles and the cables strung between them, on wet asphalt, with Poly Haven's street
+//            furniture about. Every sign, shopfront and lit window is a rectangle light, and the brightest bloom.
+//            People walk up the lane and along the street, and others stand about (Quaternius' characters).
+//   castle   the Castle level in the early afternoon, under a partly cloudy sky (Poly Haven's, an environment map
+//            that lights it and that its metals reflect), every material in it made for it: dressed stone walls, a
+//            cobbled courtyard, grass round about. In the courtyard, a grid of spheres from mirror to matte in metal
+//            and in plastic, blocks of each pattern in relief, the helmet on marble (dissolving), two cars (one
+//            turning under spot lights), the animated characters, and flickering torches.
+//   sponza   the Sponza atrium (or the level --map names) with the characters, the helmet (dissolving) and lamps
+//            circling them, the level's materials stood in for by its names' words.
+//   helmet   Flame's dissolve as its showcase's gif showed it: the helmet alone on a grey ground in a park (Poly
+//            Haven's, an environment map, as Flame's was a forest's), burning away along a noise map in blue sparks
+//            and coming back.
+//   gallery  an art gallery in the afternoon, built here, for light and the materials it falls on: a sun hall with
+//            twelve spheres of as many materials, blocks in relief, paintings on a red wall and the helmet; a studio
+//            with the car turning under softboxes; a color room with a Cornell box and neon tubes over a pool; and a
+//            courtyard. Global illumination bounces the sun's and the sky's light, and by night (--hour 21, or T) the
+//            lamps', the spot lights' and the softboxes'.
+//
+//     nsc fetch.ns --run                            once: downloads the alley's, the cove's and Seoul's models and
+//                                                   textures and the castle's and the helmet's skies (about 1 GB,
+//                                                   all CC0 but one character, CC BY 3.0) into assets/ (or one
+//                                                   part: --run alley, about 200 MB; cove, 700 MB; seoul, 165 MB;
+//                                                   skies, 50 MB). Without the skies, the castle and the helmet
+//                                                   have the sky the others have
+//     ./build.sh && ./showcase                      fly: W A S D, Space and C, drag with the left button to look,
+//                                                   Shift faster. T and G: the time of day forward and back
+//                                                   (from under an environment map, the computed sky again).
+//                                                   1: shadows  2: ambient occlusion  3: reflections
+//                                                   4: coarser meshes far off  5: bloom and glow  6: parallax
+//                                                   7: rectangle lights  8: global illumination (Sponza's and
+//                                                   the gallery's)
+//                                                   Esc: quit
+//     ./showcase --scene seoul                      another scene (cove, castle, sponza, helmet, gallery; --map Castle
+//                                                   and the like: another level in Sponza's place)
+//     ./showcase --view 2                           start at a preset view (alley 0 to 4, cove 0 to 4, seoul 0 to 4,
+//                                                   castle 0 to 6, sponza 0 to 3, helmet 0 to 1, gallery 0 to
+//                                                   5), or --camera x,y,z,yaw,pitch (degrees) for one of your own
+//     ./showcase --hour 18.5                        the time of day (6 sunrise to 18 sunset, then dusk and night;
+//                                                   Seoul's is 21:30, the gallery's 16:00; given, the castle and
+//                                                   the helmet have the computed sky in place of their
+//                                                   environment maps)
+//     ./showcase --png alley.png                    no window: renders one frame into a PNG, --time seconds into
+//                                                   the scene (2 by default), --size pixels (1600x900 by default)
+//     ./showcase --frames 600                       stops by itself after 600 frames
+//     ./showcase --coarser off                      always the meshes themselves, never their coarser versions
+//     ./showcase --off shadows,bloom                what to start without, of shadows, occlusion, reflections,
+//                                                   coarser, bloom, parallax, rectangles (the rectangle lights)
+//                                                   and gi (global illumination), as keys 1 to 8 toggle them
+//
+// Run it from the NightSummit folder: it reads ../Showcase/Assets, assets/ (which fetch.ns fills) and shaders/*.spv
+// (which ./build-shaders.sh makes).
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import std::env;
+import std::nd;
+import std::image;
+import glfw;
+import glfw::surfaces;
+import vulkan;
+import vulkan::vk;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::rhi;
+import flame::renderer;
+import scenes::common;
+import scenes::castle;
+import scenes::sponza;
+import scenes::alley;
+import scenes::cove;
+import scenes::seoul;
+import scenes::helmet;
+import scenes::gallery;
+
+const SHADERS = "shaders/";
+
+// ---- the camera (PlayerScript)
+
+struct Mouse { var x: float64; var y: float64; }
+
+def steer(scene: Scene&, window: const glfw::Window&, mouse: Mouse&, dt: float32)
+{
+    let (mx, my) = window.cursor();
+    let dragging = window.mouse(glfw::Mouse::Left);
+    let fast = window.key(glfw::Key::LeftShift);
+    for (e in scene.world: has[Transform mut, FlyController mut])
+    {
+        if (dragging)
+        {
+            e.yaw += ((mx - mouse.x) * 0.004) as float32;
+            e.pitch = clampf(e.pitch - ((my - mouse.y) * 0.004) as float32, -1.5f, 1.5f);
+        }
+        e.orientation = lookDirection(e.yaw, e.pitch);
+        let step = e.speed * (fast ? 4.0f : 1.0f) * dt;
+        let forward = e.forward();
+        let right = e.right();
+        if (window.key(glfw::Key::W)) { e.position = e.position + forward * step; }
+        if (window.key(glfw::Key::S)) { e.position = e.position - forward * step; }
+        if (window.key(glfw::Key::D)) { e.position = e.position + right * step; }
+        if (window.key(glfw::Key::A)) { e.position = e.position - right * step; }
+        if (window.key(glfw::Key::Space)) { e.position.y += step; }
+        if (window.key(glfw::Key::C)) { e.position.y -= step; }
+    }
+    mouse = Mouse{mx, my};
+}
+
+// T and G move the time of day on (two hours a second), from just before sunrise to night and round. An environment
+// map is a photograph, its sun where it was when it was taken: they leave it for the computed sky, which moves.
+def turnTheDay(scene: Scene&, window: const glfw::Window&, dt: float32)
+{
+    let forward = window.key(glfw::Key::T);
+    let back = window.key(glfw::Key::G);
+    if (!forward && !back) { return; }
+    scene.leaveMap();
+    var d = scene.daylight;
+    d.hour += (forward ? 2.0f : -2.0f) * dt;
+    if (d.hour > 22.0f) { d.hour = 5.0f; }
+    if (d.hour < 5.0f) { d.hour = 22.0f; }
+    scene.setDaylight(d);
+}
+
+// ---- the program
+
+// The value after `--name` on the command line, or "".
+def option(name: const String&) -> String
+{
+    let args = env::args();
+    for (i in Range(args.len() - 1L)) { if (args[i] == name) { return args[i + 1L]; } }
+    return "";
+}
+
+def describe(r: const Renderer&) -> String
+{
+    let s = r.stats;
+    return f"{s.draws} draws, {s.triangles / 1000L}k triangles, {s.shadowDraws} shadow draws ({s.shadowTriangles / 1000L}k triangles), {s.joints} joints";
+}
+
+// What to show, from the command line.
+struct Setup
+{
+    var scene: String;
+    var map: String;
+    var view: View;
+    var hour: float32;
+    var hourGiven: bool;        // --hour, which takes a scene off its environment map
+    var off: List<String>;      // the renderer's features to start without (--off; --coarser off)
+}
+
+const FEATURES = "shadows, occlusion, reflections, coarser, bloom, parallax, rectangles and gi";
+
+// Turns off the features `setup` names.
+def turnOff(r: Renderer&, setup: const Setup&) -> Result<void>
+{
+    for (name in setup.off)
+    {
+        if (name == "shadows") { r.shadowsOn = false; }
+        else if (name == "occlusion") { r.occlusionOn = false; }
+        else if (name == "reflections") { r.reflectionsOn = false; }
+        else if (name == "coarser") { r.coarserOn = false; }
+        else if (name == "bloom") { r.bloomOn = false; }
+        else if (name == "parallax") { r.parallaxOn = false; }
+        else if (name == "rectangles") { r.rectanglesOn = false; }
+        else if (name == "gi") { r.giOn = false; }
+        else
+        {
+            eprint(f"flame: --off takes {FEATURES}, separated by commas, not '{name}'");
+            return Error("a feature --off doesn't know");
+        }
+    }
+    return;
+}
+
+def buildScene(r: Renderer&, setup: const Setup&) -> Result<Scene>
+{
+    if (setup.scene == "alley") { return buildAlley(r, setup.view, setup.hour); }
+    if (setup.scene == "cove") { return buildCove(r, setup.view, setup.hour); }
+    if (setup.scene == "seoul") { return buildSeoul(r, setup.view, setup.hour); }
+    if (setup.scene == "castle") { return buildCastle(r, setup.view, setup.hour); }
+    if (setup.scene == "helmet") { return buildHelmet(r, setup.view, setup.hour); }
+    if (setup.scene == "gallery") { return buildGallery(r, setup.view, setup.hour); }
+    return buildSponza(r, setup.map, setup.view, setup.hour);
+}
+
+def build(r: Renderer&, setup: const Setup&) -> Result<Scene>
+{
+    var scene = attempt buildScene(r, setup);
+    // an hour asked for is the time of day's, which an environment map's sun can't follow
+    if (setup.hourGiven) { scene.leaveMap(); }
+    return scene;
+}
+
+// No window: lets the scene run `seconds`, then renders one frame into a PNG.
+def renderPng(path: const String&, setup: const Setup&, seconds: float32, width: uint32, height: uint32) -> Result<void>
+{
+    let instance = attempt vulkan::Instance(app: "flame showcase", validation: true);
+    let device = attempt vulkan::Device(instance);
+    let format = vk::Format::R8G8B8A8Srgb;
+    var r = attempt makeRenderer(device, format, width, height, SHADERS);
+    attempt turnOff(r, setup);
+    var scene = attempt build(r, setup);
+    let dt = 1.0f / 60.0f;
+    var t = 0.0f;
+    while (t < seconds)
+    {
+        scene.update(dt);
+        followLamps(scene);
+        t += dt;
+    }
+    let out = attempt device.image(width, height, format, vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::TransferSrc);
+    let pixels = attempt device.buffer((width * height * 4u) as uint64, vk::BufferUsageFlags::TransferDst, vulkan::Memory::Readback);
+    attempt device.run((cmd) => {
+        cmd.transition(out.target(), vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        r.render(cmd, scene, out.view, 0L);
+        cmd.transition(out.target(), vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::TransferSrcOptimal);
+        cmd.copyImageToBuffer(out, pixels);
+        cmd.barrier();
+    });
+    let rgba = pixels.read<uint8>((width * height * 4u) as int64);
+    var img = nd::zeros<uint8>(height as int64, width as int64, 3L);
+    for (y in Range(height as int64))
+    {
+        for (x in Range(width as int64))
+        {
+            let at = (y * (width as int64) + x) * 4L;
+            img[y, x, 0L] = rgba[at];
+            img[y, x, 1L] = rgba[at + 1L];
+            img[y, x, 2L] = rgba[at + 2L];
+        }
+    }
+    attempt image::writePng(path, img);
+    print(f"wrote {path}: {describe(r)}; {vulkan::validationErrors()} validation errors");
+    return;
+}
+
+def main() -> Result<void>
+{
+    var setup = Setup{option("--scene"), option("--map")};
+    if (setup.map.len() > 0L && setup.scene.len() == 0L) { setup.scene = "sponza"; }
+    if (setup.scene.len() == 0L) { setup.scene = "alley"; }
+    if (setup.map.len() == 0L) { setup.map = "sponza"; }
+    if (setup.scene != "alley" && setup.scene != "cove" && setup.scene != "seoul" && setup.scene != "castle" && setup.scene != "sponza" &&
+        setup.scene != "helmet" && setup.scene != "gallery")
+    {
+        return Error("--scene is alley, cove, seoul, castle, sponza, helmet or gallery");
+    }
+    let castle = setup.scene == "castle";
+    let alley = setup.scene == "alley";
+    let cove = setup.scene == "cove";
+    let seoul = setup.scene == "seoul";
+    let helmet = setup.scene == "helmet";
+    let gallery = setup.scene == "gallery";
+    let presets = alley ? alleyViews() : cove ? coveViews() : seoul ? seoulViews() : castle ? castleViews() :
+                  helmet ? helmetViews() : gallery ? galleryViews() : sponzaViews();
+    let pick = option("--view").toInt64().valueOr(0L);
+    if (pick < 0L || pick >= presets.len())
+    {
+        return Error("--view is one of the scene's presets: alley 0 to 4, cove 0 to 4, seoul 0 to 4, castle 0 to 6, sponza 0 to 3, helmet 0 to 1, gallery 0 to 5");
+    }
+    setup.view = presets[pick];
+    // --camera x,y,z,yaw,pitch: a view of your own (yaw and pitch in degrees)
+    let camera = option("--camera").split(",");
+    if (camera.len() == 5L)
+    {
+        let at = (i: int64) => camera[i].strip().toFloat64().valueOr(0.0) as float32;
+        setup.view = View{Vec3{at(0L), at(1L), at(2L)}, radians(at(3L)), radians(at(4L))};
+    }
+    for (name in option("--off").split(","))
+    {
+        let n = name.strip();
+        if (n.len() > 0L) { setup.off.append(n); }
+    }
+    if (option("--coarser") == "off") { setup.off.append(String("coarser")); }
+    setup.hourGiven = option("--hour").len() > 0L;
+    setup.hour = option("--hour").toFloat64().valueOr(alley ? 16.8 : cove ? 16.5 : seoul ? 21.5 : castle ? 13.5 : gallery ? 16.0 : 13.0) as float32;
+    let png = option("--png");
+    if (png.len() > 0L)
+    {
+        let seconds = option("--time").toFloat64().valueOr(2.0) as float32;
+        var width = 1600u;
+        var height = 900u;
+        let size = option("--size").split("x");
+        if (size.len() == 2L)
+        {
+            width = size[0].toInt64().valueOr(0L) as uint32;
+            height = size[1].toInt64().valueOr(0L) as uint32;
+            if (width == 0u || height == 0u || width > 8192u || height > 8192u) { return Error("--size is WIDTHxHEIGHT, as in 1280x720"); }
+        }
+        attempt renderPng(png, setup, seconds, width, height);
+        return;
+    }
+    let limit = option("--frames").toInt64().valueOr(-1L);
+
+    var window = attempt glfw::Window(1600, 900, "Flame on NightSummit");
+    let instance = attempt vulkan::Instance(app: "flame showcase", extensions: glfw::vulkanExtensions(), validation: true);
+    var surface = attempt glfw::surface(instance, window);
+    let device = attempt vulkan::Device(instance, surface);
+    let (width, height) = window.framebufferSize();
+    var presenter = attempt vulkan::Presenter(device, take(surface), width, height);
+    var r = attempt makeRenderer(device, presenter.format(), width as uint32, height as uint32, SHADERS);
+    attempt turnOff(r, setup);
+    var scene = attempt build(r, setup);
+    print("Fly: W A S D, Space and C, drag with the left button to look, Shift faster.  T and G: the time of day.  " +
+          "1: shadows  2: ambient occlusion  3: reflections  4: coarser meshes far off  5: bloom  6: parallax  7: rectangle lights  " +
+          "8: global illumination  Esc: quit");
+
+    var mouse = Mouse{};
+    let (mx, my) = window.cursor();
+    mouse = Mouse{mx, my};
+    var frames = 0L;
+    var last = glfw::time();
+    let start = last;
+    var shown = 0L;
+    var secondStart = last;
+    var was1 = false;
+    var was2 = false;
+    var was3 = false;
+    var was4 = false;
+    var was5 = false;
+    var was6 = false;
+    var was7 = false;
+    var was8 = false;
+    let name = setup.scene == "sponza" ? setup.map : setup.scene;
+    while (!window.shouldClose() && (limit < 0L || frames < limit))
+    {
+        glfw::pollEvents();
+        if (window.key(glfw::Key::Escape)) { window.close(); }
+        let now = glfw::time();
+        let dt = (now - last > 0.05 ? 0.05 : now - last) as float32;
+        last = now;
+        let down1 = window.key(glfw::Key::Num1);
+        let down2 = window.key(glfw::Key::Num2);
+        let down3 = window.key(glfw::Key::Num3);
+        let down4 = window.key(glfw::Key::Num4);
+        let down5 = window.key(glfw::Key::Num5);
+        let down6 = window.key(glfw::Key::Num6);
+        let down7 = window.key(glfw::Key::Num7);
+        let down8 = window.key(glfw::Key::Num8);
+        if (down1 && !was1) { r.shadowsOn = !r.shadowsOn; }
+        if (down2 && !was2) { r.occlusionOn = !r.occlusionOn; }
+        if (down3 && !was3) { r.reflectionsOn = !r.reflectionsOn; }
+        if (down4 && !was4) { r.coarserOn = !r.coarserOn; }
+        if (down5 && !was5) { r.bloomOn = !r.bloomOn; }
+        if (down6 && !was6) { r.parallaxOn = !r.parallaxOn; }
+        if (down7 && !was7) { r.rectanglesOn = !r.rectanglesOn; }
+        if (down8 && !was8) { r.giOn = !r.giOn; }
+        was1 = down1;
+        was2 = down2;
+        was3 = down3;
+        was4 = down4;
+        was5 = down5;
+        was6 = down6;
+        was7 = down7;
+        was8 = down8;
+
+        steer(scene, window, mouse, dt);
+        turnTheDay(scene, window, dt);
+        scene.update(dt);
+        followLamps(scene);
+
+        let (w, h) = window.framebufferSize();
+        if (w <= 0 || h <= 0) { continue; }
+        attempt r.resize(w as uint32, h as uint32);
+        let slot = presenter.slot();
+        attempt presenter.draw(w, h, (cmd, target, depth) => { r.render(cmd, scene, target.view, slot); });
+        frames += 1L;
+        shown += 1L;
+        if (now - secondStart >= 1.0)
+        {
+            let shadows = r.shadowsOn ? "on" : "off";
+            let ao = r.occlusionOn ? "on" : "off";
+            let mirrors = r.reflectionsOn ? "on" : "off";
+            let lod = r.coarserOn ? "on" : "off";
+            let glow = r.bloomOn ? "on" : "off";
+            let relief = r.parallaxOn ? "on" : "off";
+            let rects = r.rectanglesOn ? "on" : "off";
+            let bounce = !r.giBuilt ? "none" : r.giOn ? "on" : "off";
+            let hour = scene.daylight.hour as int64;
+            let minute = ((scene.daylight.hour - hour as float32) * 60.0f) as int64;
+            let pad = minute < 10L ? "0" : "";
+            // an environment map's sun is where the photograph has it, at no hour of the scene's
+            let when = scene.environment.map > 0.0f ? "" : f" at {hour}:{pad}{minute}";
+            window.setTitle(f"Flame on NightSummit: {name}{when}, {shown} fps, {describe(r)} " +
+                            f"(1: shadows {shadows}, 2: ambient occlusion {ao}, 3: reflections {mirrors}, 4: coarser far off {lod}, 5: bloom {glow}, 6: parallax {relief}, 7: rectangle lights {rects}, 8: global illumination {bounce}, T and G: time of day)");
+            shown = 0L;
+            secondStart = now;
+        }
+    }
+    device.waitIdle();
+    let seconds = glfw::time() - start;
+    print(f"{frames} frames in {seconds} s ({frames as float64 / seconds} fps) on {device.physical().name()}: {describe(r)}; " +
+          f"{vulkan::validationErrors()} validation errors");
+    return;
+}

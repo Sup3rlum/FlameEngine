@@ -1,0 +1,149 @@
+#version 460
+// Voxelizing a mesh for global illumination (flame::gi), each invocation one of its triangles. Every voxel whose
+// center is within half a voxel's diagonal of the triangle takes, if the triangle is the nearest to it, how far it is
+// (16 bits) and the triangle's color there (5, 6 and 5 bits, of its square root): one atomic minimum, so the nearest
+// wins. A second pass, once every triangle has had its say, writes the winner's normal into the voxels it won.
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vertices { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices { uint i[]; };
+
+layout(push_constant) uniform Voxelize
+{
+    mat4 world;
+    Vertices vertices;
+    Indices indices;
+    vec4 grid;          // the voxels' corner, a voxel's width
+    vec4 dims;          // voxels along x, y and z; triangles
+    vec4 material;      // uv scale; 1 if its albedo's alpha cuts it out; the pass (0 or 1); the albedo's width
+} push;
+
+layout(set = 0, binding = 0) uniform sampler2D albedoMap;         // the mesh's material's
+layout(set = 1, binding = 0, r32ui) uniform uimage3D surface;
+layout(set = 1, binding = 1, rgba8) uniform writeonly image3D rawNormals;
+
+const uint STRIDE = 14u;        // floats a vertex: position, normal, tangent, bitangent, uv
+
+vec3 positionOf(uint k) { uint b = k * STRIDE; return vec3(push.vertices.v[b], push.vertices.v[b + 1u], push.vertices.v[b + 2u]); }
+vec3 normalOf(uint k) { uint b = k * STRIDE + 3u; return vec3(push.vertices.v[b], push.vertices.v[b + 1u], push.vertices.v[b + 2u]); }
+vec2 uvOf(uint k) { uint b = k * STRIDE + 12u; return vec2(push.vertices.v[b], push.vertices.v[b + 1u]); }
+
+// The barycentric coordinates of the point of triangle abc nearest to p (Ericson, Real-Time Collision Detection).
+vec3 nearestOnTriangle(vec3 p, vec3 a, vec3 b, vec3 c)
+{
+    vec3 ab = b - a;
+    vec3 ac = c - a;
+    vec3 ap = p - a;
+    float d1 = dot(ab, ap);
+    float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { return vec3(1.0, 0.0, 0.0); }
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp);
+    float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { return vec3(0.0, 1.0, 0.0); }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { float v = d1 / (d1 - d3); return vec3(1.0 - v, v, 0.0); }
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp);
+    float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { return vec3(0.0, 0.0, 1.0); }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { float w = d2 / (d2 - d6); return vec3(1.0 - w, 0.0, w); }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+    {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return vec3(0.0, 1.0 - w, w);
+    }
+    float denom = 1.0 / (va + vb + vc);
+    float v = vb * denom;
+    float w = vc * denom;
+    return vec3(1.0 - v - w, v, w);
+}
+
+// (the square root, so that dark colors keep more of their 5 and 6 bits)
+uint packColor(vec3 c)
+{
+    c = sqrt(clamp(c, 0.0, 1.0));
+    return (uint(c.r * 31.0 + 0.5) << 11) | (uint(c.g * 63.0 + 0.5) << 5) | uint(c.b * 31.0 + 0.5);
+}
+
+void main()
+{
+    uint tri = gl_GlobalInvocationID.x;
+    if (tri >= uint(push.dims.w)) { return; }
+    uint i0 = push.indices.i[tri * 3u];
+    uint i1 = push.indices.i[tri * 3u + 1u];
+    uint i2 = push.indices.i[tri * 3u + 2u];
+    vec3 a = (push.world * vec4(positionOf(i0), 1.0)).xyz;
+    vec3 b = (push.world * vec4(positionOf(i1), 1.0)).xyz;
+    vec3 c = (push.world * vec4(positionOf(i2), 1.0)).xyz;
+    vec3 face = cross(b - a, c - a);
+    float twice = length(face);
+    if (twice < 1e-12) { return; }
+    face /= twice;
+    mat3 turn = mat3(push.world);
+    vec3 na = turn * normalOf(i0);
+    vec3 nb = turn * normalOf(i1);
+    vec3 nc = turn * normalOf(i2);
+    vec2 ua = uvOf(i0) * push.material.x;
+    vec2 ub = uvOf(i1) * push.material.x;
+    vec2 uc = uvOf(i2) * push.material.x;
+
+    float voxel = push.grid.w;
+    vec3 origin = push.grid.xyz;
+    ivec3 dims = ivec3(push.dims.xyz);
+    float band = 0.87 * voxel;
+    // the albedo's mip level whose texels are about a voxel wide on this triangle
+    vec2 e1 = ub - ua;
+    vec2 e2 = uc - ua;
+    float uvTwice = abs(e1.x * e2.y - e1.y * e2.x);
+    float texelsAcross = sqrt(uvTwice / twice) * push.material.w;
+    float lod = log2(max(texelsAcross * voxel, 1.0));
+
+    vec3 lo = min(a, min(b, c)) - band;
+    vec3 hi = max(a, max(b, c)) + band;
+    ivec3 vlo = clamp(ivec3(floor((lo - origin) / voxel - 0.5)), ivec3(0), dims - 1);
+    ivec3 vhi = clamp(ivec3(ceil((hi - origin) / voxel - 0.5)), ivec3(0), dims - 1);
+    // across the two axes the triangle faces least along, and along the third only where its plane is near
+    vec3 facing = abs(face);
+    int axis = facing.x > facing.y ? (facing.x > facing.z ? 0 : 2) : (facing.y > facing.z ? 1 : 2);
+    int u = (axis + 1) % 3;
+    int w = (axis + 2) % 3;
+    float reach = band / facing[axis];
+    for (int i = vlo[u]; i <= vhi[u]; i++)
+    {
+        for (int j = vlo[w]; j <= vhi[w]; j++)
+        {
+            float cu = origin[u] + (float(i) + 0.5) * voxel;
+            float cw = origin[w] + (float(j) + 0.5) * voxel;
+            float h = a[axis] - (face[u] * (cu - a[u]) + face[w] * (cw - a[w])) / face[axis];
+            int k0 = max(vlo[axis], int(floor((h - reach - origin[axis]) / voxel - 0.5)));
+            int k1 = min(vhi[axis], int(ceil((h + reach - origin[axis]) / voxel - 0.5)));
+            for (int k = k0; k <= k1; k++)
+            {
+                ivec3 v;
+                v[u] = i;
+                v[w] = j;
+                v[axis] = k;
+                vec3 center = origin + (vec3(v) + 0.5) * voxel;
+                vec3 bary = nearestOnTriangle(center, a, b, c);
+                vec3 q = a * bary.x + b * bary.y + c * bary.z;
+                float d = distance(center, q);
+                if (d > band) { continue; }
+                vec4 color = textureLod(albedoMap, ua * bary.x + ub * bary.y + uc * bary.z, lod);
+                if (push.material.y > 0.5 && color.a < 0.5) { continue; }
+                uint value = (uint(clamp(d / band, 0.0, 1.0) * 65535.0) << 16) | packColor(color.rgb);
+                if (push.material.z < 0.5) { imageAtomicMin(surface, v, value); }
+                else if (imageLoad(surface, v).r == value)
+                {
+                    vec3 n = na * bary.x + nb * bary.y + nc * bary.z;
+                    n = dot(n, n) > 1e-12 ? normalize(n) : face;
+                    imageStore(rawNormals, v, vec4(n * 0.5 + 0.5, 1.0));
+                }
+            }
+        }
+    }
+}

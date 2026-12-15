@@ -1,0 +1,1335 @@
+// flame::gltf - models in glTF 2.0 (a .gltf, its .bin and its images, or all of them in one .glb): the format Blender
+// exports and asset libraries offer (Poly Haven, whose models the alley is made of, Poly Pizza, and Khronos' samples).
+// Their meshes become the engine's vertices, and their materials its four maps. A rigged model's skins and animations
+// become a skinned mesh, its skeleton and keyframes (loadRiggedGltf).
+//
+// glTF is right-handed (y up, +z toward the viewer) and the engine left-handed, so z is mirrored, and with it the
+// order of each triangle's corners, to keep the side its normal is on in front (as Flame's meshes have it: the
+// cross product of a triangle's edges along its normal). glTF's materials are metallic-roughness ones, like the
+// engine's:
+//   base color -> albedo;
+//   the metallic-roughness texture's G (roughness) and B (metal) and the occlusion texture's R -> the detail map's
+//     G, B and A (its R, height, is for parallax, which models don't use);
+//   normals -> the normal map, green flipped (glTF's are OpenGL's: +y up the image, which is -v; the engine's +y is
+//     along +v, as its levels and generated materials have it);
+//   emission -> emissive.
+// Tangents and bitangents are worked out from the uvs (the files' own, if any, are ignored). Images are read by
+// std::image, which takes JPEG (as Poly Haven's models ship) and PPM, but not yet PNG. The deferred renderer has no
+// transparency, so blended materials are drawn opaque, as glass over the dark inside of what they cover: darker and
+// glossier than their color says. Masked ones (sails, grilles) are drawn whole, without their holes. (Their alpha is
+// lost anyway when, as Poly Haven's are, their images are JPEGs.)
+//
+// A skinned vertex is placed by its joints' transforms times their inverse bind matrices, which take the mesh's
+// space into each joint's. So the vertices are kept in their mesh's space, and the transforms of the nodes above the
+// skeleton (an armature turned from Blender's z up, and scaled) go into its root joint's pose. Mirroring z keeps all
+// of this consistent: each matrix M becomes F M F, with F the mirror, and each rotation's axis is mirrored and its
+// angle turned round.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import std::json;
+import std::path;
+import std::fs;
+import std::nd;
+import std::image;
+import flame::math;
+import flame::content;
+import flame::materials;
+import flame::animation;
+
+extern def memcpy(dst: void*, src: void*, n: uint64) -> void*;
+
+// ---- what the loader gives
+
+// What a material is made of, before its images are read (loadMaterial reads them).
+struct MaterialSource
+{
+    var name: String;
+    var color: String;                    // image files, "" for none
+    var normal: String;
+    var metalRough: String;
+    var occlusion: String;
+    var emissive: String;
+    var colorFactor: Vec4 = Vec4{1.0f, 1.0f, 1.0f, 1.0f};
+    var metallic: float32 = 1.0f;
+    var roughness: float32 = 1.0f;
+    var emission: Vec3;
+    var blend: bool;                      // alphaMode BLEND (glass), drawn opaque as glass
+    var alpha: String;                    // where the surface is (white) and isn't (black), "" for everywhere: leaves
+                                          // cut out of the cards they're drawn on
+}
+
+// A piece of a model: one primitive of one node, in the model's space (its node's transforms applied, then
+// mirrored into the engine's handedness).
+struct Part
+{
+    var name: String;                     // its node's
+    var mesh: MeshData;
+    var material: int64 = -1L;            // in GltfModel.materials; -1 for none
+    var origin: Vec3;                     // where its node puts its own origin, in the model's space
+}
+
+struct GltfModel
+{
+    var parts: List<Part>;
+    var materials: List<MaterialSource>;
+
+    // The parts whose node has this name.
+    def named(name: const String&) -> List<int64>
+    {
+        var out: List<int64>;
+        for (i, p in enumerate(parts)) { if (p.name == name) { out.append(i); } }
+        return out;
+    }
+}
+
+// ---- the file, as json::decode reads it (Optional members may be left out)
+
+struct GltfTextureRef { var index: int64; }
+
+struct GltfPbr
+{
+    var baseColorFactor: Optional<List<float64>>;
+    var baseColorTexture: Optional<GltfTextureRef>;
+    var metallicFactor: Optional<float64>;
+    var roughnessFactor: Optional<float64>;
+    var metallicRoughnessTexture: Optional<GltfTextureRef>;
+}
+
+struct GltfMaterial
+{
+    var name: Optional<String>;
+    var pbrMetallicRoughness: Optional<GltfPbr>;
+    var normalTexture: Optional<GltfTextureRef>;
+    var occlusionTexture: Optional<GltfTextureRef>;
+    var emissiveTexture: Optional<GltfTextureRef>;
+    var emissiveFactor: Optional<List<float64>>;
+    var alphaMode: Optional<String>;
+}
+
+struct GltfNode
+{
+    var name: Optional<String>;
+    var mesh: Optional<int64>;
+    var children: Optional<List<int64>>;
+    var matrix: Optional<List<float64>>;
+    var translation: Optional<List<float64>>;
+    var rotation: Optional<List<float64>>;
+    var scale: Optional<List<float64>>;
+    var skin: Optional<int64>;
+}
+
+struct GltfPrimitive
+{
+    var attributes: HashMap<String, int64>;
+    var indices: Optional<int64>;
+    var material: Optional<int64>;
+    var mode: Optional<int64>;
+}
+
+struct GltfMesh { var primitives: List<GltfPrimitive>; }
+struct GltfView { var buffer: int64; var byteOffset: Optional<int64>; var byteLength: int64; var byteStride: Optional<int64>; }
+struct GltfBuffer { var uri: Optional<String>; var byteLength: int64; }
+struct GltfTexture { var source: Optional<int64>; }
+struct GltfImage { var uri: Optional<String>; }
+struct GltfScene { var nodes: Optional<List<int64>>; }
+struct GltfSkin { var joints: List<int64>; var inverseBindMatrices: Optional<int64>; }
+struct GltfTarget { var node: Optional<int64>; var path: String; }
+struct GltfChannel { var sampler: int64; var target: GltfTarget; }
+struct GltfSampler { var input: int64; var output: int64; var interpolation: Optional<String>; }
+struct GltfAnimation { var name: Optional<String>; var channels: List<GltfChannel>; var samplers: List<GltfSampler>; }
+
+struct GltfFile
+{
+    var scene: Optional<int64>;
+    var scenes: Optional<List<GltfScene>>;
+    var nodes: Optional<List<GltfNode>>;
+    var meshes: Optional<List<GltfMesh>>;
+    var bufferViews: Optional<List<GltfView>>;
+    var buffers: Optional<List<GltfBuffer>>;
+    var materials: Optional<List<GltfMaterial>>;
+    var textures: Optional<List<GltfTexture>>;
+    var images: Optional<List<GltfImage>>;
+    var skins: Optional<List<GltfSkin>>;
+    var animations: Optional<List<GltfAnimation>>;
+}
+
+// An accessor: `count` elements of `width` components each (an accessor's "type" is a reserved word here, so these
+// are read from the Json by hand).
+struct Accessor
+{
+    var view: int64 = -1L;
+    var offset: int64;
+    var componentType: int64;
+    var count: int64;
+    var width: int64;
+    var normalized: bool;
+}
+
+// The file with its buffers read, while its nodes become parts.
+struct Loading
+{
+    var file: GltfFile;
+    var accessors: List<Accessor>;
+    var buffers: List<String>;
+    var folder: String;
+    var path: String;
+}
+
+// ---- loading
+
+def loadGltf(file: const String&) -> Result<GltfModel>
+{
+    let l = attempt readGltf(file);
+    var out: GltfModel;
+    for (m in l.file.materials.valueOr([])) { out.materials.append(sourceOf(l, m)); }
+    // the scene's nodes and their children, from the identity
+    let scenes = l.file.scenes.valueOr([]);
+    var roots: List<int64>;
+    if (scenes.len() > 0L) { roots = scenes[l.file.scene.valueOr(0L)].nodes.valueOr([]); }
+    else { for (i in Range(l.file.nodes.valueOr([]).len())) { roots.append(i); } }
+    for (r in roots) { attempt visit(l, r, Mat4::identity(), out, 0); }
+    return out;
+}
+
+// A little-endian uint32 in `bytes` at `at`.
+def u32At(bytes: const String&, at: int64) -> int64
+{
+    let p = bytes.cstr() as uint8*;
+    return (p[at] as int64) | (p[at + 1L] as int64) << 8L | (p[at + 2L] as int64) << 16L | (p[at + 3L] as int64) << 24L;
+}
+
+// The file and its buffers. A .gltf's buffers are files beside it; a .glb is one file: a 12-byte header ("glTF",
+// version 2, length), then chunks of a length, a type and their bytes: the json, then the binary buffer (the first
+// buffer, which has no uri).
+def readGltf(file: const String&) -> Result<Loading>
+{
+    var bytes = attempt readFile(file) else "reading a glTF file";
+    var embedded = String("");
+    let glb = bytes.len() >= 12L && bytes.startsWith("glTF");
+    if (glb)
+    {
+        if (u32At(bytes, 4L) != 2L) { return Error("a .glb that isn't glTF 2"); }
+        var text = String("");
+        var at = 12L;
+        while (at + 8L <= bytes.len())
+        {
+            let size = u32At(bytes, at);
+            let kind = u32At(bytes, at + 4L);
+            if (at + 8L + size > bytes.len()) { return Error("a .glb chunk past the end of its file"); }
+            if (kind == 0x4E4F534AL && text.len() == 0L) { text = bytes[at + 8L : at + 8L + size]; }
+            else if (kind == 0x004E4942L && embedded.len() == 0L) { embedded = bytes[at + 8L : at + 8L + size]; }
+            at += 8L + size;
+        }
+        if (text.len() == 0L) { return Error("a .glb without its json"); }
+        bytes = take(text);
+    }
+    let doc = attempt json::parse(bytes) else "parsing a glTF file";
+    var l = Loading{folder: path::parent(file), path: file.copy()};
+    l.file = attempt json::decode<GltfFile>(doc) else "a glTF file";
+    let accessors = doc.lookup("accessors");
+    if (accessors != null) { for (a in (*accessors).items()) { l.accessors.append(attempt accessorOf(a)); } }
+    var buffers: List<String>;
+    for (i, b in enumerate(l.file.buffers.valueOr([])))
+    {
+        let uri = b.uri.valueOr("");
+        if (uri.len() == 0L && glb && i == 0L)
+        {
+            if (embedded.len() < b.byteLength) { return Error("a .glb's buffer shorter than the file says"); }
+            buffers.append(take(embedded));
+            continue;
+        }
+        if (uri.len() == 0L || uri.startsWith("data:"))
+        {
+            eprint(f"flame: {file}: only buffers in files of their own, or a .glb's own, are supported (not embedded ones)");
+            return Error("a glTF buffer that isn't a file");
+        }
+        let data = attempt readFile(path::join(l.folder, uri)) else "reading a glTF buffer";
+        if (data.len() < b.byteLength) { return Error("a glTF buffer shorter than the file says"); }
+        buffers.append(data);
+    }
+    l.buffers = take(buffers);
+    return l;
+}
+
+def accessorOf(a: const Json&) -> Result<Accessor>
+{
+    var out = Accessor{view: a.getInt64("bufferView").valueOr(-1L), offset: a.getInt64("byteOffset").valueOr(0L),
+                       normalized: a.getBool("normalized").valueOr(false)};
+    out.componentType = attempt a.getInt64("componentType") else "an accessor";
+    out.count = attempt a.getInt64("count") else "an accessor";
+    let kind = attempt a.getString("type") else "an accessor";
+    out.width = match kind.cstr()[0]
+    {
+        'S' => 1L,
+        'V' => (kind[3] - '0') as int64,
+        _ => (kind[3] - '0') as int64 * (kind[3] - '0') as int64,   // MAT2, MAT3, MAT4
+    };
+    return out;
+}
+
+def componentSize(componentType: int64) -> int64
+{
+    return match componentType { 5120L => 1L, 5121L => 1L, 5122L => 2L, 5123L => 2L, _ => 4L };
+}
+
+// An accessor's elements as floats (normalized integers to 0..1 or -1..1), `width` to an element.
+def floatsOf(l: const Loading&, index: int64) -> Result<List<float32>>
+{
+    if (index < 0L || index >= l.accessors.len()) { return Error("an accessor that isn't there"); }
+    let a = l.accessors[index];
+    var out = List<float32>::filled(0.0f, a.count * a.width);
+    if (a.view < 0L) { return out; }                              // (all zeros, as glTF has it)
+    let views = l.file.bufferViews.valueOr([]);
+    if (a.view >= views.len()) { return Error("a buffer view that isn't there"); }
+    let v = views[a.view];
+    let size = componentSize(a.componentType);
+    let stride = v.byteStride.valueOr(size * a.width);
+    let start = v.byteOffset.valueOr(0L) + a.offset;
+    let bytes = l.buffers[v.buffer].cstr() as uint8*;
+    if (a.count > 0L && start + (a.count - 1L) * stride + size * a.width > l.buffers[v.buffer].len())
+    {
+        return Error("an accessor past the end of its buffer");
+    }
+    for (i in Range(a.count))
+    {
+        let at = bytes + start + i * stride;
+        for (k in Range(a.width))
+        {
+            let p = at + k * size;
+            var x = 0.0f;
+            if (a.componentType == 5126L) { memcpy(&x as void*, p as void*, 4ul); }
+            else if (a.componentType == 5121L) { x = p[0] as float32 / (a.normalized ? 255.0f : 1.0f); }
+            else if (a.componentType == 5123L)
+            {
+                x = ((p[0] as uint32) | (p[1] as uint32) << 8u) as float32 / (a.normalized ? 65535.0f : 1.0f);
+            }
+            else if (a.componentType == 5120L)
+            {
+                let s = p[0] as int32 >= 128 ? p[0] as int32 - 256 : p[0] as int32;
+                x = a.normalized ? maxf(s as float32 / 127.0f, -1.0f) : s as float32;
+            }
+            else if (a.componentType == 5122L)
+            {
+                let u = (p[0] as int32) | (p[1] as int32) << 8;
+                let s = u >= 32768 ? u - 65536 : u;
+                x = a.normalized ? maxf(s as float32 / 32767.0f, -1.0f) : s as float32;
+            }
+            else { return Error("a component type the loader doesn't read"); }
+            out[i * a.width + k] = x;
+        }
+    }
+    return out;
+}
+
+// An accessor of indices (unsigned bytes, shorts or ints).
+def indicesOf(l: const Loading&, index: int64) -> Result<List<uint32>>
+{
+    let a = l.accessors[index];
+    let views = l.file.bufferViews.valueOr([]);
+    if (a.view < 0L || a.view >= views.len() || a.width != 1L) { return Error("bad glTF indices"); }
+    let v = views[a.view];
+    let size = componentSize(a.componentType);
+    let stride = v.byteStride.valueOr(size);
+    let start = v.byteOffset.valueOr(0L) + a.offset;
+    if (a.count > 0L && start + (a.count - 1L) * stride + size > l.buffers[v.buffer].len())
+    {
+        return Error("indices past the end of their buffer");
+    }
+    let bytes = l.buffers[v.buffer].cstr() as uint8*;
+    var out = List<uint32>::withCapacity(a.count);
+    for (i in Range(a.count))
+    {
+        let p = bytes + start + i * stride;
+        out.append(match a.componentType
+        {
+            5121L => p[0] as uint32,
+            5123L => (p[0] as uint32) | (p[1] as uint32) << 8u,
+            _ => (p[0] as uint32) | (p[1] as uint32) << 8u | (p[2] as uint32) << 16u | (p[3] as uint32) << 24u,
+        });
+    }
+    return out;
+}
+
+// A glTF point or direction in the engine's space: z mirrored.
+def mirrored(v: Vec3) -> Vec3 { return Vec3{v.x, v.y, -v.z}; }
+
+def numbers(xs: const List<float64>&, n: int64, fallback: Vec4) -> Vec4
+{
+    if (xs.len() < n) { return fallback; }
+    return Vec4{xs[0] as float32, xs[1] as float32, n > 2L ? xs[2] as float32 : fallback.z,
+                n > 3L ? xs[3] as float32 : fallback.w};
+}
+
+// A node's transform, relative to its parent: its matrix, or its translation, rotation and scale.
+def localOf(n: const GltfNode&) -> Mat4
+{
+    match n.matrix
+    {
+        Some(m) =>
+        {
+            var out: Mat4;
+            if (m.len() == 16L) { for (i in Range(16L)) { out.m[i] = m[i] as float32; } return out; }
+        }
+        None => {}
+    }
+    let t = numbers(n.translation.valueOr([]), 3L, Vec4{});
+    let r = numbers(n.rotation.valueOr([]), 4L, Vec4{0.0f, 0.0f, 0.0f, 1.0f});
+    let s = numbers(n.scale.valueOr([]), 3L, Vec4{1.0f, 1.0f, 1.0f, 0.0f});
+    return Mat4::trs(xyz(t), Quat{r.x, r.y, r.z, r.w}.normalized(), xyz(s));
+}
+
+def visit(l: const Loading&, index: int64, parent: const Mat4&, out: GltfModel&, depth: int32) -> Result<void>
+{
+    let nodes = l.file.nodes.valueOr([]);
+    if (index < 0L || index >= nodes.len() || depth > 64) { return Error("a glTF node that isn't there (or a loop)"); }
+    let n = nodes[index];
+    let world = parent * localOf(n);
+    match n.mesh
+    {
+        Some(m) =>
+        {
+            let meshes = l.file.meshes.valueOr([]);
+            if (m < 0L || m >= meshes.len()) { return Error("a glTF mesh that isn't there"); }
+            for (p in meshes[m].primitives)
+            {
+                if (p.mode.valueOr(4L) != 4L) { continue; }              // triangles only
+                var part = Part{name: n.name.valueOr(""), material: p.material.valueOr(-1L),
+                                origin: mirrored(world.translation())};
+                part.mesh = attempt meshOf(l, p, world);
+                out.parts.append(take(part));
+            }
+        }
+        None => {}
+    }
+    for (c in n.children.valueOr([])) { attempt visit(l, c, world, out, depth + 1); }
+    return;
+}
+
+// A primitive's triangles in the engine's space, with tangent frames.
+def meshOf(l: const Loading&, p: const GltfPrimitive&, world: const Mat4&) -> Result<MeshData>
+{
+    let positionAt = p.attributes.get("POSITION");
+    if (positionAt.isNone()) { return Error("a glTF primitive without positions"); }
+    let positions = attempt floatsOf(l, positionAt.value());
+    let count = positions.len() / 3L;
+    let normals = match p.attributes.get("NORMAL") { Some(i) => attempt floatsOf(l, i), None => List<float32>() };
+    let uvs = match p.attributes.get("TEXCOORD_0") { Some(i) => attempt floatsOf(l, i), None => List<float32>() };
+    // normals turn by the inverse transpose (the same, for rotations and even scales)
+    let normalMatrix = world.inverse().transposed();
+    var out: MeshData;
+    out.vertices = List<StaticVertex>::withCapacity(count);
+    for (i in Range(count))
+    {
+        var v: StaticVertex;
+        v.position = mirrored(world.transformPoint(Vec3{positions[i * 3L], positions[i * 3L + 1L], positions[i * 3L + 2L]}));
+        if (normals.len() == count * 3L)
+        {
+            v.normal = normalize(mirrored(normalMatrix.transformDir(Vec3{normals[i * 3L], normals[i * 3L + 1L],
+                                                                         normals[i * 3L + 2L]})));
+        }
+        if (uvs.len() == count * 2L) { v.uv = Vec2{uvs[i * 2L], uvs[i * 2L + 1L]}; }
+        out.bounds.enclose(v.position);
+        out.vertices.append(v);
+    }
+    match p.indices
+    {
+        Some(i) => { out.indices = attempt indicesOf(l, i); }
+        None => { for (i in Range(count)) { out.indices.append(i as uint32); } }
+    }
+    if (out.indices.len() % 3L != 0L) { return Error("a glTF triangle list that isn't whole triangles"); }
+    attempt checkIndices(l.path, out.indices, count);
+    // mirroring turned each triangle over: put two corners the other way round
+    for (var t = 0L; t < out.indices.len(); t += 3L)
+    {
+        let b = out.indices[t + 1L];
+        out.indices[t + 1L] = out.indices[t + 2L];
+        out.indices[t + 2L] = b;
+    }
+    if (normals.len() != count * 3L) { smoothNormals(out); }
+    tangentFrames(out);
+    return out;
+}
+
+// Normals for a mesh without them: each vertex's triangles' (weighted by their area).
+def smoothNormals(mesh: MeshData&)
+{
+    for (v in mesh.vertices) { v.normal = Vec3{}; }
+    for (var t = 0L; t < mesh.indices.len(); t += 3L)
+    {
+        let a = mesh.indices[t] as int64;
+        let b = mesh.indices[t + 1L] as int64;
+        let c = mesh.indices[t + 2L] as int64;
+        let n = cross(mesh.vertices[b].position - mesh.vertices[a].position,
+                      mesh.vertices[c].position - mesh.vertices[a].position);
+        for (k in [a, b, c]) { mesh.vertices[k].normal = mesh.vertices[k].normal + n; }
+    }
+    for (v in mesh.vertices) { v.normal = normalize(v.normal); }
+}
+
+// Each vertex's tangent (along +u, across its normal) and bitangent (along +v), from its triangles' positions and
+// uvs (Lengyel's method, each triangle counting the same). Where the uvs don't change, they stay zero, and the
+// G-buffer shader works the frame out on the screen.
+def tangentFrames(mesh: MeshData&)
+{
+    let n = mesh.vertices.len();
+    var along = List<Vec3>::filled(Vec3{}, n);
+    var up = List<Vec3>::filled(Vec3{}, n);
+    for (var t = 0L; t < mesh.indices.len(); t += 3L)
+    {
+        let a = mesh.indices[t] as int64;
+        let b = mesh.indices[t + 1L] as int64;
+        let c = mesh.indices[t + 2L] as int64;
+        let e1 = mesh.vertices[b].position - mesh.vertices[a].position;
+        let e2 = mesh.vertices[c].position - mesh.vertices[a].position;
+        let d1 = mesh.vertices[b].uv - mesh.vertices[a].uv;
+        let d2 = mesh.vertices[c].uv - mesh.vertices[a].uv;
+        let det = d1.x * d2.y - d2.x * d1.y;
+        if (absf(det) < 1e-12f) { continue; }
+        let r = 1.0f / det;
+        let du = (e1 * d2.y - e2 * d1.y) * r;
+        let dv = (e2 * d1.x - e1 * d2.x) * r;
+        if (dot(du, du) < 1e-20f || dot(dv, dv) < 1e-20f) { continue; }
+        let tu = normalize(du);
+        let tv = normalize(dv);
+        for (k in [a, b, c])
+        {
+            along[k] = along[k] + tu;
+            up[k] = up[k] + tv;
+        }
+    }
+    for (i in Range(n))
+    {
+        let normal = mesh.vertices[i].normal;
+        let t = along[i] - normal * dot(normal, along[i]);
+        let usable = dot(t, t) > 1e-12f && dot(up[i], up[i]) > 1e-12f;
+        mesh.vertices[i].tangent = usable ? normalize(t) : Vec3{};
+        mesh.vertices[i].bitangent = usable ? normalize(up[i]) : Vec3{};
+    }
+}
+
+// What a glTF material says, with its images' files.
+def sourceOf(l: const Loading&, m: const GltfMaterial&) -> MaterialSource
+{
+    var out = MaterialSource{name: m.name.valueOr("")};
+    let imageOf = (ref: const Optional<GltfTextureRef>&) => {
+        let textures = l.file.textures.valueOr([]);
+        let images = l.file.images.valueOr([]);
+        match ref
+        {
+            Some(r) =>
+            {
+                if (r.index >= 0L && r.index < textures.len())
+                {
+                    let source = textures[r.index].source.valueOr(-1L);
+                    if (source >= 0L && source < images.len())
+                    {
+                        let uri = images[source].uri.valueOr("");
+                        if (uri.len() > 0L) { return path::join(l.folder, uri); }
+                    }
+                }
+            }
+            None => {}
+        }
+        return String("");
+    };
+    match m.pbrMetallicRoughness
+    {
+        Some(pbr) =>
+        {
+            out.color = imageOf(pbr.baseColorTexture);
+            out.metalRough = imageOf(pbr.metallicRoughnessTexture);
+            out.colorFactor = numbers(pbr.baseColorFactor.valueOr([]), 4L, out.colorFactor);
+            out.metallic = pbr.metallicFactor.valueOr(1.0) as float32;
+            out.roughness = pbr.roughnessFactor.valueOr(1.0) as float32;
+        }
+        None => {}
+    }
+    out.normal = imageOf(m.normalTexture);
+    out.occlusion = imageOf(m.occlusionTexture);
+    out.emissive = imageOf(m.emissiveTexture);
+    out.emission = xyz(numbers(m.emissiveFactor.valueOr([]), 3L, Vec4{}));
+    out.blend = m.alphaMode.valueOr("OPAQUE") == "BLEND";
+    out.alpha = alphaBeside(out.color);
+    return out;
+}
+
+// A color image's alpha map, if one is beside it: Poly Haven's plants carry theirs as an image of its own, which
+// their glTF files leave out (fetch.ns downloads it as <name>_alpha_<size>.jpg, beside <name>_diff_<size>.jpg).
+def alphaBeside(color: const String&) -> String
+{
+    match color.rfind("_diff_")
+    {
+        Some(at) =>
+        {
+            let rest = color[at + 6L:];
+            let dot = rest.rfind(".").valueOr(rest.len());
+            let file = color[:at] + "_alpha_" + rest[:dot] + ".jpg";
+            if (fs::isFile(file)) { return file; }
+        }
+        None => {}
+    }
+    return String("");
+}
+
+// ---- materials
+
+// An image file as a map (RGB, alpha 255).
+def readMap(file: const String&) -> Result<Map>
+{
+    let img = attempt image::read(file) else "reading a texture";
+    let h = img.dim(0);
+    let w = img.dim(1);
+    var out = Map{w, h};
+    out.texels = List<uint8>::filled(255 as uint8, w * h * 4L);
+    let src = img.flat().data;
+    for (i in Range(w * h))
+    {
+        out.texels.address()[i * 4L] = src[i * 3L];
+        out.texels.address()[i * 4L + 1L] = src[i * 3L + 1L];
+        out.texels.address()[i * 4L + 2L] = src[i * 3L + 2L];
+    }
+    return out;
+}
+
+// Channel `channel` of a map at the texel matching (x, y) of a width-by-height one (the nearest, if their sizes
+// differ).
+def channelAt(m: const Map&, x: int64, y: int64, width: int64, height: int64, channel: int64) -> uint8
+{
+    let sx = m.width == width ? x : x * m.width / width;
+    let sy = m.height == height ? y : y * m.height / height;
+    return m.texels[(sy * m.width + sx) * 4L + channel];
+}
+
+// Puts `coverage` (its red) into the albedo's alpha, and the average color of what it covers into what it doesn't,
+// so that the mipmaps, which mix the two, don't darken the leaves' edges toward the black around them.
+def cutOut(albedo: Map&, coverage: const Map&)
+{
+    let w = albedo.width;
+    let h = albedo.height;
+    var sum = Vec3{};
+    var covered = 0L;
+    for (y in Range(h))
+    {
+        for (x in Range(w))
+        {
+            let at = (y * w + x) * 4L;
+            let a = channelAt(coverage, x, y, w, h, 0L);
+            albedo.texels[at + 3L] = a;
+            if (a >= 128 as uint8)
+            {
+                sum = sum + Vec3{albedo.texels[at] as float32, albedo.texels[at + 1L] as float32, albedo.texels[at + 2L] as float32};
+                covered++;
+            }
+        }
+    }
+    if (covered == 0L) { return; }
+    let mean = sum * (1.0f / covered as float32);
+    for (i in Range(w * h))
+    {
+        if (albedo.texels[i * 4L + 3L] >= 128 as uint8) { continue; }
+        albedo.texels[i * 4L] = (mean.x + 0.5f) as uint8;
+        albedo.texels[i * 4L + 1L] = (mean.y + 0.5f) as uint8;
+        albedo.texels[i * 4L + 2L] = (mean.z + 0.5f) as uint8;
+    }
+}
+
+def toLinear(c: float32) -> float32 { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
+def toSrgb(c: float32) -> float32 { return c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f; }
+def srgbByte(c: float32) -> uint8 { return (clampf(toSrgb(c), 0.0f, 1.0f) * 255.0f + 0.5f) as uint8; }
+
+// An sRGB map's colors times a (linear) factor, as glTF's base color and emissive factors are applied.
+def tint(m: Map&, factor: Vec3)
+{
+    if (factor.x == 1.0f && factor.y == 1.0f && factor.z == 1.0f) { return; }
+    var table = List<uint8>::filled(0 as uint8, 768L);
+    for (i in Range(256L))
+    {
+        let c = toLinear(i as float32 / 255.0f);
+        table[i] = srgbByte(c * factor.x);
+        table[256L + i] = srgbByte(c * factor.y);
+        table[512L + i] = srgbByte(c * factor.z);
+    }
+    for (i in Range(m.width * m.height))
+    {
+        for (k in Range(3L)) { m.texels[i * 4L + k] = table[k * 256L + m.texels[i * 4L + k] as int64]; }
+    }
+}
+
+// OpenGL's normal maps (+y up the image) the engine's way (+y along v, down the image).
+def flipGreen(m: Map&)
+{
+    for (i in Range(m.width * m.height)) { m.texels[i * 4L + 1L] = 255 as uint8 - m.texels[i * 4L + 1L]; }
+}
+
+def flat(c: Vec3) -> Map { return Map::filled(srgbByte(c.x), srgbByte(c.y), srgbByte(c.z), 255 as uint8); }
+
+// A glTF material's maps, its images read.
+def loadMaterial(s: const MaterialSource&) -> Result<MaterialImage>
+{
+    var out: MaterialImage;
+    let factor = xyz(s.colorFactor);
+    // glass over a dark inside: a tenth as bright, five times as smooth
+    let seenThrough = s.blend ? 0.1f : 1.0f;
+    if (s.color.len() > 0L)
+    {
+        out.albedo = attempt readMap(s.color);
+        tint(out.albedo, factor * seenThrough);
+    }
+    else { out.albedo = flat(factor * seenThrough); }
+    if (s.alpha.len() > 0L)
+    {
+        cutOut(out.albedo, attempt readMap(s.alpha));
+        out.cutout = true;
+    }
+    if (s.normal.len() > 0L)
+    {
+        out.normal = attempt readMap(s.normal);
+        flipGreen(out.normal);
+    }
+    else { out.normal = Map::filled(128 as uint8, 128 as uint8, 255 as uint8, 255 as uint8); }
+    // detail: height (none), roughness, metal, occlusion
+    var metalRough = Map::filled(0 as uint8, 255 as uint8, 255 as uint8, 255 as uint8);
+    if (s.metalRough.len() > 0L) { metalRough = attempt readMap(s.metalRough); }
+    var occlusion = Map::filled(255 as uint8, 255 as uint8, 255 as uint8, 255 as uint8);
+    if (s.occlusion.len() > 0L)
+    {
+        if (s.occlusion == s.metalRough) { occlusion = metalRough; }
+        else { occlusion = attempt readMap(s.occlusion); }
+    }
+    let w = metalRough.width >= occlusion.width ? metalRough.width : occlusion.width;
+    let h = metalRough.height >= occlusion.height ? metalRough.height : occlusion.height;
+    out.detail = Map{w, h};
+    out.detail.texels = List<uint8>::withCapacity(w * h * 4L);
+    let rough = clampf(s.roughness, 0.0f, 1.0f) * (s.blend ? 0.2f : 1.0f);
+    let metal = clampf(s.metallic, 0.0f, 1.0f);
+    for (y in Range(h))
+    {
+        for (x in Range(w))
+        {
+            out.detail.texels.append(128 as uint8);
+            out.detail.texels.append((channelAt(metalRough, x, y, w, h, 1L) as float32 * rough + 0.5f) as uint8);
+            out.detail.texels.append((channelAt(metalRough, x, y, w, h, 2L) as float32 * metal + 0.5f) as uint8);
+            out.detail.texels.append(channelAt(occlusion, x, y, w, h, 0L));
+        }
+    }
+    if (s.emissive.len() > 0L)
+    {
+        out.emissive = attempt readMap(s.emissive);
+        tint(out.emissive, s.emission);
+        out.emission = 1.0f;
+    }
+    else if (s.emission.x > 0.0f || s.emission.y > 0.0f || s.emission.z > 0.0f)
+    {
+        out.emissive = flat(s.emission);
+        out.emission = 1.0f;
+    }
+    else { out.emissive = Map::filled(0 as uint8, 0 as uint8, 0 as uint8, 255 as uint8); }
+    return out;
+}
+
+// A texture set of the kind texture libraries offer (Poly Haven's): color, normals (OpenGL's convention), a map of
+// ambient occlusion, roughness and metal in R, G and B, and height, which parallax occlusion mapping reads
+// `parallax` deep. `uvScale` repeats it.
+def loadTextureSet(color: const String&, normal: const String&, arm: const String&, height: const String&,
+                   parallax: float32 = 0.0f, uvScale: float32 = 1.0f) -> Result<MaterialImage>
+{
+    var out = MaterialImage{parallax: parallax, uvScale: uvScale};
+    out.albedo = attempt readMap(color);
+    out.normal = attempt readMap(normal);
+    flipGreen(out.normal);
+    let occlusionRoughMetal = attempt readMap(arm);
+    var relief = Map::filled(128 as uint8, 128 as uint8, 128 as uint8, 255 as uint8);
+    if (height.len() > 0L) { relief = attempt readMap(height); }
+    let w = occlusionRoughMetal.width;
+    let h = occlusionRoughMetal.height;
+    out.detail = Map{w, h};
+    out.detail.texels = List<uint8>::withCapacity(w * h * 4L);
+    for (y in Range(h))
+    {
+        for (x in Range(w))
+        {
+            out.detail.texels.append(channelAt(relief, x, y, w, h, 0L));
+            out.detail.texels.append(channelAt(occlusionRoughMetal, x, y, w, h, 1L));
+            out.detail.texels.append(channelAt(occlusionRoughMetal, x, y, w, h, 2L));
+            out.detail.texels.append(channelAt(occlusionRoughMetal, x, y, w, h, 0L));
+        }
+    }
+    out.emissive = Map::filled(0 as uint8, 0 as uint8, 0 as uint8, 255 as uint8);
+    return out;
+}
+
+// ---- rigged models: skins and their animations
+
+const GLTF_FRAMES = 24.0f;      // a clip's frames a second, as Flame's clips (and Animator) count them
+
+// A rigged model: every skinned primitive merged into one mesh over one skeleton (the skins of one character's parts
+// list the same joints), each vertex marked with its primitive's material, and the model's animations.
+struct RiggedGltf
+{
+    var rig: RiggedMeshData;              // in the engine's space; its bounds, the rest pose's
+    var materialOf: List<int64>;          // per vertex: its primitive's material, in `materials` (-1: none)
+    var materials: List<MaterialSource>;
+    var clips: List<AnimationData>;       // named as in the file, less any "Armature|" before; in frames, 24 a second
+
+    // The clip called `name`, if there is one.
+    def clip(name: const String&) -> Optional<AnimationData>
+    {
+        for (c in clips) { if (c.name == name) { return c; } }
+        return null;
+    }
+
+    // Each vertex's uv moved to the middle of its material's cell in paletteOf(materials).
+    def paletted()
+    {
+        let n = materials.len();
+        for (i in Range(rig.vertices.len()))
+        {
+            rig.vertices[i].uv = paletteUv(materialOf[i] < 0L ? n : materialOf[i], n + 1L);
+        }
+    }
+}
+
+// A node's transform as a translation, rotation and scale (a matrix's taken apart, if that is how it's given).
+def trsOf(n: const GltfNode&) -> Transform
+{
+    match n.matrix
+    {
+        Some(m) =>
+        {
+            if (m.len() == 16L)
+            {
+                var mat: Mat4;
+                for (i in Range(16L)) { mat.m[i] = m[i] as float32; }
+                let s = Vec3{length(xyz(mat.column(0L))), length(xyz(mat.column(1L))), length(xyz(mat.column(2L)))};
+                var unit = mat;
+                for (r in Range(3L))
+                {
+                    unit.set(r, 0L, mat.at(r, 0L) / s.x);
+                    unit.set(r, 1L, mat.at(r, 1L) / s.y);
+                    unit.set(r, 2L, mat.at(r, 2L) / s.z);
+                }
+                return Transform{mat.translation(), Quat::fromMatrix(unit), s};
+            }
+        }
+        None => {}
+    }
+    let t = numbers(n.translation.valueOr([]), 3L, Vec4{});
+    let r = numbers(n.rotation.valueOr([]), 4L, Vec4{0.0f, 0.0f, 0.0f, 1.0f});
+    let s = numbers(n.scale.valueOr([]), 3L, Vec4{1.0f, 1.0f, 1.0f, 0.0f});
+    return Transform{xyz(t), Quat{r.x, r.y, r.z, r.w}.normalized(), xyz(s)};
+}
+
+// `child` placed by `parent`, as one transform: exact when the parent's scale is the same along every axis.
+def under(parent: const Transform&, child: const Transform&) -> Transform
+{
+    return Transform{parent.position + parent.orientation.rotate(parent.scale * child.position),
+                     (parent.orientation * child.orientation).normalized(), parent.scale * child.scale};
+}
+
+def evenScale(s: Vec3) -> bool
+{
+    let k = maxf(absf(s.x), 1e-12f);
+    return absf(s.x - s.y) <= 1e-4f * k && absf(s.x - s.z) <= 1e-4f * k;
+}
+
+// Where a node is in the scene: its transform under each of its parents'.
+def worldOf(nodes: const List<GltfNode>&, parent: const List<int64>&, index: int64) -> Result<Transform>
+{
+    var out = Transform::at(Vec3{});
+    var i = index;
+    var depth = 0L;
+    while (i >= 0L)
+    {
+        let local = trsOf(nodes[i]);
+        if (!evenScale(local.scale)) { return Error("a skeleton under a node scaled unevenly"); }
+        out = under(local, out);
+        i = parent[i];
+        depth++;
+        if (depth > 64L) { return Error("a loop in a glTF file's nodes"); }
+    }
+    return out;
+}
+
+// A transform in the engine's space: z mirrored, and with it a rotation's axis, which then turns the other way.
+def mirroredTransform(t: const Transform&) -> Transform
+{
+    return Transform{mirrored(t.position), Quat{-t.orientation.x, -t.orientation.y, t.orientation.z, t.orientation.w}, t.scale};
+}
+
+// A matrix in the engine's space: F M F, F the mirror (diag(1, 1, -1, 1)).
+def mirroredMatrix(m: const Mat4&) -> Mat4
+{
+    var out = m;
+    for (r in Range(4L))
+    {
+        for (c in Range(4L)) { if ((r == 2L) != (c == 2L)) { out.set(r, c, -m.at(r, c)); } }
+    }
+    return out;
+}
+
+def nearMatrix(a: const Mat4&, b: const Mat4&, tolerance: float32) -> bool
+{
+    for (i in Range(16L)) { if (absf(a.m[i] - b.m[i]) > tolerance) { return false; } }
+    return true;
+}
+
+// A skin's inverse bind matrices (the identity, for each joint, if it gives none).
+def matricesOf(l: const Loading&, index: const Optional<int64>&, count: int64) -> Result<List<Mat4>>
+{
+    var out = List<Mat4>::filled(Mat4::identity(), count);
+    match index
+    {
+        Some(i) =>
+        {
+            let f = attempt floatsOf(l, i);
+            if (f.len() < count * 16L) { return Error("a skin with fewer inverse bind matrices than joints"); }
+            for (k in Range(count)) { for (e in Range(16L)) { out[k].m[e] = f[k * 16L + e]; } }
+        }
+        None => {}
+    }
+    return out;
+}
+
+// An animation sampler's keys: times (seconds) and values, `width` to a key (a cubic spline's three: in-tangent,
+// value, out-tangent, of which only the value is used, so it plays as a line through its keys).
+struct Track
+{
+    var times: List<float32>;
+    var values: List<float32>;
+    var width: int64;
+    var step: bool;
+    var cubic: bool;
+
+    def key(k: int64) -> Vec4
+    {
+        let at = (cubic ? k * 3L + 1L : k) * width;
+        return Vec4{values[at], values[at + 1L], values[at + 2L], width > 3L ? values[at + 3L] : 0.0f};
+    }
+
+    // The keys around `time`, and how far from the first to the second it is (0 to 1).
+    def span(time: float32) -> (int64, int64, float32)
+    {
+        let n = times.len();
+        if (time <= times[0] || n == 1L) { return (0L, 0L, 0.0f); }
+        if (time >= times[n - 1L]) { return (n - 1L, n - 1L, 0.0f); }
+        var lo = 0L;
+        var hi = n - 1L;
+        while (hi - lo > 1L)
+        {
+            let mid = (lo + hi) / 2L;
+            if (times[mid] <= time) { lo = mid; } else { hi = mid; }
+        }
+        let f = step ? 0.0f : (time - times[lo]) / maxf(times[hi] - times[lo], 1e-9f);
+        return (lo, hi, f);
+    }
+
+    def vec3At(time: float32) -> Vec3
+    {
+        let (a, b, f) = span(time);
+        return lerp(xyz(key(a)), xyz(key(b)), f);
+    }
+
+    def quatAt(time: float32) -> Quat
+    {
+        let (a, b, f) = span(time);
+        let qa = key(a);
+        let qb = key(b);
+        return slerp(Quat{qa.x, qa.y, qa.z, qa.w}.normalized(), Quat{qb.x, qb.y, qb.z, qb.w}.normalized(), f).normalized();
+    }
+}
+
+def trackOf(l: const Loading&, s: const GltfSampler&, width: int64) -> Result<Track>
+{
+    let mode = s.interpolation.valueOr("LINEAR");
+    var out = Track{width: width, step: mode == "STEP", cubic: mode == "CUBICSPLINE"};
+    out.times = attempt floatsOf(l, s.input);
+    out.values = attempt floatsOf(l, s.output);
+    if (out.times.len() == 0L || out.values.len() < out.times.len() * width * (out.cubic ? 3L : 1L))
+    {
+        return Error("an animation sampler with fewer values than times");
+    }
+    for (i in Range(out.times.len() - 1L))
+    {
+        if (out.times[i + 1L] < out.times[i]) { return Error("an animation sampler's times out of order"); }
+    }
+    return out;
+}
+
+// Loads a rigged model: its skinned meshes, merged, its skeleton, its materials, and its animations (only those named
+// in `keep`, if any are).
+def loadRiggedGltf(file: const String&, keep: const List<String>& = List<String>()) -> Result<RiggedGltf>
+{
+    let l = attempt readGltf(file);
+    let nodes = l.file.nodes.valueOr([]);
+    let skins = l.file.skins.valueOr([]);
+    let meshes = l.file.meshes.valueOr([]);
+    if (skins.len() == 0L) { return Error("a glTF model without a skin"); }
+    var parent = List<int64>::filled(-1L, nodes.len());
+    for (i, n in enumerate(nodes))
+    {
+        for (c in n.children.valueOr([]))
+        {
+            if (c < 0L || c >= nodes.len()) { return Error("a glTF node's child that isn't there"); }
+            parent[c] = i;
+        }
+    }
+
+    // the skeleton: the first skin's joints, then any other skin's that aren't among them
+    var jointOf = List<int64>::filled(-1L, nodes.len());
+    var jointNodes: List<int64>;
+    var inverseBinds: List<Mat4>;
+    for (s in skins)
+    {
+        let matrices = attempt matricesOf(l, s.inverseBindMatrices, s.joints.len());
+        for (k, node in enumerate(s.joints))
+        {
+            if (node < 0L || node >= nodes.len()) { return Error("a skin's joint that isn't there"); }
+            if (jointOf[node] >= 0L) { continue; }
+            jointOf[node] = jointNodes.len();
+            jointNodes.append(node);
+            inverseBinds.append(matrices[k]);
+        }
+    }
+    let n = jointNodes.len();
+    var out: RiggedGltf;
+    var rest: List<Transform>;            // each joint's, relative to its parent joint (in glTF's space)
+    var above: List<Transform>;           // for a root joint, where the nodes above it put it; else the identity
+    var isRoot: List<bool>;
+    var root = -1L;
+    for (j in Range(n))
+    {
+        let node = jointNodes[j];
+        var joint = JointData{name: nodes[node].name.valueOr(f"joint {j}"), bind: mirroredMatrix(inverseBinds[j].inverse())};
+        for (c in nodes[node].children.valueOr([])) { if (jointOf[c] >= 0L) { joint.children.append(jointOf[c] as uint32); } }
+        out.rig.joints.append(take(joint));
+        let top = parent[node] < 0L || jointOf[parent[node]] < 0L;
+        isRoot.append(top);
+        if (top && root < 0L) { root = j; }
+        rest.append(trsOf(nodes[node]));
+        if (top && parent[node] >= 0L) { above.append(attempt worldOf(nodes, parent, parent[node])); }
+        else { above.append(Transform::at(Vec3{})); }
+    }
+    if (root < 0L) { return Error("a skeleton without a root (its joints in a loop)"); }
+    out.rig.root = root as uint32;
+
+    // the skinned meshes, in their own space (a skin binding its joints one move apart from the first's has its
+    // vertices moved by that, into the first's)
+    for (node in nodes)
+    {
+        if (node.mesh.isNone() || node.skin.isNone()) { continue; }
+        let m = node.mesh.value();
+        let s = node.skin.value();
+        if (m < 0L || m >= meshes.len() || s < 0L || s >= skins.len()) { return Error("a glTF mesh or skin that isn't there"); }
+        let skin = skins[s];
+        let matrices = attempt matricesOf(l, skin.inverseBindMatrices, skin.joints.len());
+        if (skin.joints.len() == 0L) { return Error("a skin without joints"); }
+        let move = inverseBinds[jointOf[skin.joints[0]]].inverse() * matrices[0];
+        for (k, joint in enumerate(skin.joints))
+        {
+            if (!nearMatrix(inverseBinds[jointOf[joint]].inverse() * matrices[k], move, 1e-3f))
+            {
+                return Error("a model whose skins bind its joints differently");
+            }
+        }
+        for (p in meshes[m].primitives)
+        {
+            if (p.mode.valueOr(4L) != 4L) { continue; }
+            let mesh = attempt meshOf(l, p, move);
+            let count = mesh.vertices.len();
+            let jointsAt = p.attributes.get("JOINTS_0");
+            let weightsAt = p.attributes.get("WEIGHTS_0");
+            if (jointsAt.isNone() || weightsAt.isNone()) { return Error("a skinned primitive without joints and weights"); }
+            let js = attempt floatsOf(l, jointsAt.value());
+            let ws = attempt floatsOf(l, weightsAt.value());
+            if (js.len() != count * 4L || ws.len() != count * 4L) { return Error("a skinned primitive's joints or weights miscounted"); }
+            let base = out.rig.vertices.len();
+            for (i in Range(count))
+            {
+                let v = mesh.vertices[i];
+                var sv: SkinnedVertex;
+                sv.position = v.position;
+                sv.normal = v.normal;
+                sv.tangent = v.tangent;
+                sv.bitangent = v.bitangent;
+                sv.uv = v.uv;
+                var total = 0.0f;
+                for (k in Range(4L)) { total += maxf(ws[i * 4L + k], 0.0f); }
+                for (k in Range(4L))
+                {
+                    let w = maxf(ws[i * 4L + k], 0.0f);
+                    let index = js[i * 4L + k] as int64;
+                    if (w > 0.0f && (index < 0L || index >= skin.joints.len())) { return Error("a vertex weighted to a joint its skin hasn't"); }
+                    sv.joints[k] = w > 0.0f ? jointOf[skin.joints[index]] as int32 : 0;
+                    sv.weights[k] = total > 0.0f ? w / total : (k == 0L ? 1.0f : 0.0f);
+                }
+                out.rig.vertices.append(sv);
+                out.materialOf.append(p.material.valueOr(-1L));
+            }
+            for (i in mesh.indices) { out.rig.indices.append(i + base as uint32); }
+        }
+    }
+    if (out.rig.vertices.len() == 0L) { return Error("a glTF model without a skinned mesh"); }
+    for (mat in l.file.materials.valueOr([])) { out.materials.append(sourceOf(l, mat)); }
+
+    // its bounds, posed as it rests
+    var restPose: List<Transform>;
+    for (j in Range(n)) { restPose.append(mirroredTransform(isRoot[j] ? under(above[j], rest[j]) : rest[j])); }
+    let skeleton = Skeleton::of(out.rig);
+    var skinning = skeleton.rest();
+    skeleton.skin(restPose, skinning);
+    var bounds: AABB;
+    for (v in out.rig.vertices)
+    {
+        var p = Vec3{};
+        for (k in Range(4L)) { p = p + skinning[v.joints[k] as int64].transformPoint(v.position) * v.weights[k]; }
+        bounds.enclose(p);
+    }
+    out.rig.bounds = bounds;
+
+    // the animations: each joint's pose at every time any of its tracks has a key
+    for (a in l.file.animations.valueOr([]))
+    {
+        let full = a.name.valueOr("");
+        var cut = 0L;
+        for (i in Range(full.len())) { if (full[i] == '|') { cut = i + 1L; } }
+        let name = full[cut:];
+        if (keep.len() > 0L && !keep.contains(name)) { continue; }
+        var tracks: List<Track>;
+        var moves = List<int64>::filled(-1L, n);
+        var turns = List<int64>::filled(-1L, n);
+        var sizes = List<int64>::filled(-1L, n);
+        var times: List<float32>;
+        for (c in a.channels)
+        {
+            let node = c.target.node.valueOr(-1L);
+            if (node < 0L || node >= nodes.len() || jointOf[node] < 0L) { continue; }
+            let what = c.target.path;
+            if (what != "translation" && what != "rotation" && what != "scale") { continue; }
+            if (c.sampler < 0L || c.sampler >= a.samplers.len()) { return Error("an animation channel's sampler isn't there"); }
+            let track = attempt trackOf(l, a.samplers[c.sampler], what == "rotation" ? 4L : 3L);
+            times.extend(track.times);
+            let j = jointOf[node];
+            if (what == "translation") { moves[j] = tracks.len(); }
+            else if (what == "rotation") { turns[j] = tracks.len(); }
+            else { sizes[j] = tracks.len(); }
+            tracks.append(track);
+        }
+        if (tracks.len() == 0L) { continue; }
+        sortBy(times, (x, y) => x < y);
+        var keys: List<float32>;
+        for (t in times) { if (keys.len() == 0L || t - keys[keys.len() - 1L] > 1e-5f) { keys.append(t); } }
+        var clip = AnimationData{name.copy(), keys[keys.len() - 1L] * GLTF_FRAMES};
+        for (t in keys)
+        {
+            var frame = KeyFrame{t * GLTF_FRAMES};
+            for (j in Range(n))
+            {
+                var local = rest[j];
+                if (moves[j] >= 0L) { local.position = tracks[moves[j]].vec3At(t); }
+                if (turns[j] >= 0L) { local.orientation = tracks[turns[j]].quatAt(t); }
+                if (sizes[j] >= 0L) { local.scale = tracks[sizes[j]].vec3At(t); }
+                frame.pose.append(mirroredTransform(isRoot[j] ? under(above[j], local) : local));
+            }
+            clip.frames.append(take(frame));
+        }
+        out.clips.append(take(clip));
+    }
+    return out;
+}
+
+// ---- a model's flat colors, as one material
+
+// The middle of cell `index` (of `cells`, in a row) of a palette, in uvs.
+def paletteUv(index: int64, cells: int64) -> Vec2
+{
+    return Vec2{(index as float32 + 0.5f) / maxf(cells as float32, 1.0f), 0.5f};
+}
+
+def unitByte(x: float32) -> uint8 { return (clampf(x, 0.0f, 1.0f) * 255.0f + 0.5f) as uint8; }
+
+// One material for materials that are flat colors (stylized characters' are): a palette, a cell of 4 by 4 texels for
+// each, in a row, from their factors (color, roughness, metal; images, if any, are left out), and a white one after
+// them for parts with no material. RiggedGltf::paletted puts each vertex's uv on its material's cell, so a model
+// colored this way is drawn with one material, in one draw. (The uvs don't change across a triangle, so the texture
+// is read at its full size, and the cells don't bleed into each other.)
+def paletteOf(materials: const List<MaterialSource>&) -> MaterialImage
+{
+    let cells = materials.len() + 1L;
+    var albedo = Map{cells * 4L, 4L};
+    var detail = Map{cells * 4L, 4L};
+    for (y in Range(4L))
+    {
+        for (c in Range(cells))
+        {
+            let known = c < materials.len();
+            let color = known ? xyz(materials[c].colorFactor) : Vec3{1.0f, 1.0f, 1.0f};
+            let rough = known ? materials[c].roughness : 0.8f;
+            let metal = known ? materials[c].metallic : 0.0f;
+            for (x in Range(4L))
+            {
+                albedo.texels.append(srgbByte(color.x));
+                albedo.texels.append(srgbByte(color.y));
+                albedo.texels.append(srgbByte(color.z));
+                albedo.texels.append(255 as uint8);
+                detail.texels.append(0 as uint8);
+                detail.texels.append(unitByte(rough));
+                detail.texels.append(unitByte(metal));
+                detail.texels.append(255 as uint8);
+            }
+        }
+    }
+    return MaterialImage{albedo, Map::filled(128 as uint8, 128 as uint8, 255 as uint8, 255 as uint8), detail,
+                         Map::filled(0 as uint8, 0 as uint8, 0 as uint8, 255 as uint8)};
+}
+
+// ---- tests (on flame/testdata/quad.gltf: a 2 by 1 quad facing a glTF viewer, again in a child node turned a quarter
+// about y, moved and scaled 2x, with a material of flat-colored JPEGs)
+
+test "a glTF quad comes in mirrored, facing the other way, with its front kept and its frame along u and v"
+{
+    let model = loadGltf("flame/testdata/quad.gltf").valueOr(GltfModel{});
+    expectEq(model.parts.len(), 2L);
+    let m = model.parts[0].mesh;
+    expectEq(model.parts[0].name, "base");
+    expectEq(m.indices.len(), 6L);
+    expect(nearv(m.vertices[1].position, Vec3{2.0f, 0.0f, 0.0f}));
+    expect(nearv(m.vertices[0].normal, Vec3{0.0f, 0.0f, -1.0f}));
+    // each triangle's edges turn about its normal as Flame's do
+    for (var t = 0L; t < 6L; t += 3L)
+    {
+        let a = m.vertices[m.indices[t] as int64].position;
+        let b = m.vertices[m.indices[t + 1L] as int64].position;
+        let c = m.vertices[m.indices[t + 2L] as int64].position;
+        expect(dot(cross(b - a, c - a), m.vertices[0].normal) > 0.0f);
+    }
+    expect(nearv(m.vertices[0].tangent, Vec3{1.0f, 0.0f, 0.0f}));
+    expect(nearv(m.vertices[0].bitangent, Vec3{0.0f, -1.0f, 0.0f}));   // v grows down the image, down the quad
+}
+
+test "a child node's translation, rotation and scale apply to its mesh (in glTF's space, then mirrored)"
+{
+    let model = loadGltf("flame/testdata/quad.gltf").valueOr(GltfModel{});
+    let p = model.parts[1];
+    expectEq(p.name, "moved");
+    expect(nearv(p.origin, Vec3{10.0f, 0.0f, -5.0f}));
+    expect(nearv(p.mesh.vertices[1].position, Vec3{10.0f, 0.0f, -1.0f}));   // (2, 0, 0): 4 along -z, from (10, 0, 5)
+    expect(nearv(p.mesh.vertices[0].normal, Vec3{1.0f, 0.0f, 0.0f}));
+    expectEq(model.named("moved").len(), 1L);
+}
+
+test "a glTF material's factors and maps become the engine's four maps"
+{
+    let model = loadGltf("flame/testdata/quad.gltf").valueOr(GltfModel{});
+    expectEq(model.materials.len(), 1L);
+    let image = loadMaterial(model.materials[0]).valueOr(MaterialImage{});
+    let near = (a: uint8, b: int32) => absf((a as int32 - b) as float32) <= 2.0f;
+    expect(image.albedo.width == 8L && near(image.albedo.texels[0], 200) && near(image.albedo.texels[2], 50));
+    expect(near(image.normal.texels[1], 255 - 200));                       // green flipped: +v is down the image
+    expect(near(image.detail.texels[1], 100) && image.detail.texels[2] == 0 as uint8);   // roughness halved, no metal
+    expect(near(image.detail.texels[3], 180));                             // occlusion, from the same image's red
+    expect(image.emissive.width == 1L && image.emissive.texels[0] == 255 as uint8 && image.emission == 1.0f);
+}
+
+test "a plant's alpha map, beside its color image, cuts its leaves out of their cards"
+{
+    // found beside the color image, by Poly Haven's names
+    let dir = path::join(fs::tempDir(), "flame_alpha_test");
+    expect(fs::makeDirs(dir).isOk());
+    let color = path::join(dir, "leaf_diff_1k.png");
+    let alpha = path::join(dir, "leaf_alpha_1k.jpg");
+    expect(fs::copy("flame/testdata/quad_color.jpg", color).isOk());
+    expectEq(alphaBeside(color), String(""));                       // not there (yet)
+    expect(fs::copy("flame/testdata/quad_color.jpg", alpha).isOk());
+    expectEq(alphaBeside(color), alpha);
+    expectEq(alphaBeside(String("flame/testdata/quad_color.jpg")), String(""));
+    expect(fs::removeAll(dir).isOk());
+    // its red becomes the albedo's alpha, and what it leaves out takes the color of what it covers
+    var albedo = Map{3L, 1L};
+    albedo.texels = List<uint8>::filled(255 as uint8, 12L);
+    for (i, v in enumerate([200L, 100L, 50L, 255L, 100L, 50L, 0L, 255L, 0L, 0L, 0L, 255L])) { albedo.texels[i] = v as uint8; }
+    var coverage = Map{3L, 1L};
+    coverage.texels = List<uint8>::filled(255 as uint8, 12L);
+    coverage.texels[4] = 200 as uint8;
+    coverage.texels[8] = 0 as uint8;
+    cutOut(albedo, coverage);
+    expect(albedo.texels[3] == 255 as uint8 && albedo.texels[7] == 200 as uint8 && albedo.texels[11] == 0 as uint8);
+    expect(albedo.texels[8] == 150 as uint8 && albedo.texels[9] == 75 as uint8 && albedo.texels[10] == 25 as uint8);
+    // and the material is cut out
+    let image = loadMaterial(MaterialSource{name: String("leaf"), color: String("flame/testdata/quad_color.jpg"),
+                                            alpha: String("flame/testdata/quad_color.jpg")}).valueOr(MaterialImage{});
+    expect(image.cutout && absf(image.albedo.texels[3] as float32 - 200.0f) <= 2.0f);
+}
+
+// ---- rigged models (flame/testdata/skin.glb: joints Hip and Tip, Tip 1 up from Hip, under an armature turned -90
+// degrees about x and scaled 2; a triangle at the armature's origin on Hip, one 2 up on Tip, and one 3 up, half on
+// each, from a second skin that lists Tip first; clips "Armature|Bend", turning Tip 90 degrees about x over a second,
+// and "Armature|Lift", raising Hip 1 along the armature's z over half a second)
+
+test "a .glb's skinned parts become one mesh over one skeleton, the armature's transform in its root's pose"
+{
+    let model = loadRiggedGltf("flame/testdata/skin.glb").valueOr(RiggedGltf{});
+    expectEq(model.rig.joints.len(), 2L);
+    expectEq(model.rig.joints[0].name, "Hip");
+    expectEq(model.rig.joints[1].name, "Tip");
+    expectEq(model.rig.root, 0u);
+    expectEq(model.rig.joints[0].children.len(), 1L);
+    expectEq(model.rig.vertices.len(), 9L);
+    expectEq(model.rig.indices.len(), 9L);
+    expect(model.materialOf[0] == 0L && model.materialOf[3] == 1L && model.materialOf[8] == 1L);
+    // the second skin's joint 0 is Tip, the skeleton's joint 1
+    expect(model.rig.vertices[6].joints[0] == 1 && model.rig.vertices[6].joints[1] == 0);
+    expect(near(model.rig.vertices[6].weights[0], 0.5f) && near(model.rig.vertices[6].weights[1], 0.5f));
+    // vertices stay in their mesh's space, mirrored, each triangle's corners turned about its normal as Flame's are
+    expect(nearv(model.rig.vertices[3].position, Vec3{0.0f, 0.0f, -2.0f}));
+    expect(nearv(model.rig.vertices[0].normal, Vec3{0.0f, 0.0f, -1.0f}));
+    for (var t = 0L; t < 9L; t += 3L)
+    {
+        let a = model.rig.vertices[model.rig.indices[t] as int64].position;
+        let b = model.rig.vertices[model.rig.indices[t + 1L] as int64].position;
+        let c = model.rig.vertices[model.rig.indices[t + 2L] as int64].position;
+        expect(dot(cross(b - a, c - a), model.rig.vertices[0].normal) > 0.0f);
+    }
+    // at rest the armature stands the mesh up and doubles it: 3 up its z is 6 up
+    expect(near(model.rig.bounds.hi.y, 6.0f) && near(model.rig.bounds.lo.y, 0.0f) && near(model.rig.bounds.hi.x, 1.0f));
+    expectEq(model.materials.len(), 2L);
+    expectEq(model.materials[1].name, "Blue");
+}
+
+test "a glTF animation plays on its skeleton as the file has it, mirrored"
+{
+    let model = loadRiggedGltf("flame/testdata/skin.glb").valueOr(RiggedGltf{});
+    expectEq(model.clips.len(), 2L);
+    let bend = model.clip("Bend").valueOr(AnimationData{});
+    expectEq(bend.frames.len(), 2L);
+    expect(near(bend.length, 24.0f) && near(bend.frames[1].time, 24.0f));
+    let skeleton = Skeleton::of(model.rig);
+    var skinning = skeleton.rest();
+    skeleton.skin(sample(bend, 24.0f), skinning);
+    // the tip's triangle, 1 above Tip along the armature's z, turns a quarter about x: 1 toward the armature's -y,
+    // which (turned and doubled) is 2 toward glTF's +z, the engine's -z
+    expect(nearv(skinning[1].transformPoint(model.rig.vertices[3].position), Vec3{0.0f, 2.0f, -2.0f}));
+    expect(nearv(skinning[0].transformPoint(model.rig.vertices[0].position), Vec3{}));
+    // the root's own track goes under the armature's transform
+    let lift = model.clip("Lift").valueOr(AnimationData{});
+    expect(near(lift.length, 12.0f));
+    expect(nearv(sample(lift, 12.0f)[0].position, Vec3{0.0f, 2.0f, 0.0f}));
+    expect(nearv(sample(lift, 6.0f)[0].position, Vec3{0.0f, 1.0f, 0.0f}));
+    // and only what's asked for is kept
+    expectEq(loadRiggedGltf("flame/testdata/skin.glb", [String("Lift")]).valueOr(RiggedGltf{}).clips.len(), 1L);
+}
+
+test "a palette gives each flat material a cell, and a model's uvs go to its materials' cells"
+{
+    var model = loadRiggedGltf("flame/testdata/skin.glb").valueOr(RiggedGltf{});
+    let image = paletteOf(model.materials);
+    expect(image.albedo.width == 12L && image.albedo.height == 4L && image.detail.width == 12L);
+    let at = (x: int64) => x * 4L;
+    expect(image.albedo.texels[at(1L)] == srgbByte(0.5f) && image.albedo.texels[at(1L) + 1L] == srgbByte(0.1f));
+    expect(image.albedo.texels[at(5L) + 2L] == srgbByte(0.5f) && image.albedo.texels[at(9L)] == 255 as uint8);
+    expect(image.detail.texels[at(1L) + 1L] == unitByte(0.3f) && image.detail.texels[at(5L) + 1L] == unitByte(0.9f));
+    model.paletted();
+    expect(near(model.rig.vertices[0].uv.x, 0.5f / 3.0f) && near(model.rig.vertices[4].uv.x, 1.5f / 3.0f));
+}

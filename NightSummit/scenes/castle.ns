@@ -1,0 +1,209 @@
+// scenes::castle - the Castle level in the early afternoon, under a partly cloudy sky (Poly Haven's, as an environment
+// map, as Flame's showcase had its pure sky), every material in it made for it: dressed stone walls, a cobbled
+// courtyard, grass round about. In the courtyard, a grid of spheres from mirror to matte in metal and in
+// plastic, blocks of each pattern in relief, the helmet on marble (dissolving away in sparks and coming back, as in
+// Flame's showcase), two cars (one turning under spot lights), the animated characters, and flickering torches.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::renderer;
+import scenes::common;
+
+const FLOOR = 2.73f;    // the courtyard's floor
+
+def castleViews() -> List<View>
+{
+    return [View{Vec3{-40.0f, 26.0f, -66.0f}, radians(40.0f), radians(-20.0f)},    // over the courtyard
+            View{Vec3{-17.0f, 6.5f, -63.0f}, radians(0.0f), radians(-9.0f), 0.85f}, // the spheres
+            View{Vec3{36.0f, 6.0f, -64.0f}, radians(28.0f), radians(-10.0f), 0.9f}, // the cars
+            View{Vec3{9.0f, 4.5f, -61.0f}, radians(-4.0f), radians(-9.0f), 0.9f},   // the blocks
+            View{Vec3{45.0f, 3.8f, -59.0f}, radians(42.0f), radians(-4.0f), 0.9f},  // the characters
+            View{Vec3{-120.0f, 50.0f, -150.0f}, radians(40.0f), radians(-14.0f)},   // the castle from outside
+            View{Vec3{23.3f, 6.75f, -44.9f}, radians(14.0f), radians(-6.0f)}];     // the helmet
+}
+
+// What the castle is built of, by brush: walls of sandstone, towers of darker granite, the keep of pale limestone,
+// the courtyard cobbled. (Each repeats so that a course of stone is about 60 cm, a cobble 20, at the level's scale.)
+def addCastle(scene: Scene&, r: Renderer&, lib: Library&) -> Result<void>
+{
+    let level = attempt loadLevel(ASSETS + "Maps/Castle.flen");
+    let sandstone = Surface{pattern: Pattern::Ashlar, color: srgb(204, 176, 136), accent: srgb(150, 138, 120),
+                            roughness: 0.88f, parallax: 0.025f, repeat: 8L, uvScale: 3.0f, seed: 5L};
+    let granite = Surface{pattern: Pattern::Ashlar, color: srgb(150, 146, 140), accent: srgb(96, 92, 88), roughness: 0.8f,
+                          parallax: 0.03f, repeat: 6L, uvScale: 5.0f, seed: 9L};
+    let limestone = Surface{pattern: Pattern::Ashlar, color: srgb(226, 216, 196), accent: srgb(168, 158, 140),
+                            roughness: 0.85f, parallax: 0.02f, repeat: 10L, uvScale: 3.0f, seed: 13L};
+    let cobbles = Surface{pattern: Pattern::Cobbles, color: srgb(118, 110, 100), accent: srgb(66, 60, 54), roughness: 0.85f,
+                          parallax: 0.05f, bump: 4.0f, repeat: 12L, uvScale: 4.0f, seed: 17L};
+    let walls = attempt lib.material(r, "sandstone", sandstone);
+    let towers = attempt lib.material(r, "granite", granite);
+    let keep = attempt lib.material(r, "limestone", limestone);
+    let floor = attempt lib.material(r, "cobbles", cobbles);
+    for (i, brush in enumerate(level.brushes))
+    {
+        let mesh = attempt r.addMesh(brush.mesh);
+        var material = walls;
+        if (i == 9L) { material = keep; }
+        else if (i >= 11L && i <= 14L) { material = towers; }
+        else if (i == 15L) { material = floor; }
+        scene.world.spawn(Prop{Name{f"brush {i}"}, Transform{}, Model{mesh, material}});
+    }
+    // grass all round, a little under the courtyard
+    let grass = attempt lib.material(r, "grass", Surface{pattern: Pattern::Grass, color: srgb(56, 88, 32), accent: srgb(104, 128, 50),
+                                                         roughness: 0.95f, uvScale: 6.0f, seed: 11L});
+    attempt addProp(scene, r, lib, "new_ground", grass, scaled(Vec3{-27.0f, 2.6f, -10.0f}, 0.0f, 3.0f));
+    return;
+}
+
+// Two rows of spheres on a stepped marble plinth, from mirror smooth on the left to matte on the right: gold in
+// front, red plastic on the step behind.
+def addSpheres(scene: Scene&, r: Renderer&, lib: Library&, marble: int64, center: Vec3) -> Result<void>
+{
+    attempt addProp(scene, r, lib, "cube", marble, boxAt(center + Vec3{0.0f, 0.6f, 0.0f}, Vec3{21.0f, 1.2f, 6.0f}));
+    attempt addProp(scene, r, lib, "cube", marble, boxAt(center + Vec3{0.0f, 1.9f, 1.5f}, Vec3{21.0f, 1.4f, 3.0f}));
+    for (i in Range(7L))
+    {
+        let roughness = 0.04f + i as float32 / 6.0f * 0.92f;
+        let gold = attempt lib.material(r, f"gold {i}", Surface{color: srgb(255, 200, 96), roughness: roughness, metallic: 1.0f}, 64L);
+        let plastic = attempt lib.material(r, f"plastic {i}", Surface{color: srgb(196, 28, 30), roughness: roughness}, 64L);
+        let x = center.x + (i as float32 - 3.0f) * 2.9f;
+        attempt addProp(scene, r, lib, "uvSphere", gold, scaled(Vec3{x, center.y + 2.3f, center.z - 1.5f}, 0.0f, 1.1f));
+        attempt addProp(scene, r, lib, "uvSphere", plastic, scaled(Vec3{x, center.y + 3.7f, center.z + 1.5f}, 0.0f, 1.1f));
+    }
+    return;
+}
+
+// A row of blocks, one of each pattern, in relief (parallax occlusion mapping) where the pattern has any.
+def addBlocks(scene: Scene&, r: Renderer&, lib: Library&, start: Vec3) -> Result<void>
+{
+    let surfaces = [
+        Surface{pattern: Pattern::Ashlar, color: srgb(204, 176, 136), accent: srgb(150, 138, 120), roughness: 0.88f,
+                parallax: 0.06f, repeat: 4L, seed: 5L},
+        Surface{pattern: Pattern::Bricks, color: srgb(150, 64, 42), accent: srgb(190, 184, 170), roughness: 0.85f,
+                parallax: 0.05f, repeat: 8L, seed: 3L},
+        Surface{pattern: Pattern::Cobbles, color: srgb(132, 124, 114), accent: srgb(72, 66, 60), roughness: 0.8f,
+                parallax: 0.08f, bump: 4.0f, repeat: 5L, seed: 17L},
+        Surface{pattern: Pattern::Planks, color: srgb(168, 116, 70), accent: srgb(104, 64, 34), roughness: 0.6f,
+                parallax: 0.02f, repeat: 6L, seed: 23L},
+        Surface{pattern: Pattern::Tiles, color: srgb(232, 228, 218), accent: srgb(40, 62, 92), roughness: 0.25f,
+                parallax: 0.015f, repeat: 4L, seed: 29L},
+        Surface{pattern: Pattern::Marble, color: srgb(236, 232, 226), accent: srgb(96, 96, 104), roughness: 0.1f, repeat: 2L,
+                seed: 31L},
+        Surface{pattern: Pattern::Weave, color: srgb(46, 70, 120), accent: srgb(200, 190, 160), roughness: 0.95f,
+                repeat: 48L, bump: 1.5f, seed: 37L},
+        Surface{pattern: Pattern::Brushed, color: srgb(230, 150, 110), roughness: 0.3f, metallic: 1.0f, seed: 41L}];
+    for (i, surface in enumerate(surfaces))
+    {
+        let m = attempt lib.material(r, f"block {i}", surface);
+        let at = start + Vec3{i as float32 * 3.0f, 1.1f, (i % 2L) as float32 * 0.6f};
+        attempt addProp(scene, r, lib, "cube", m, boxAt(at, Vec3{2.2f, 2.2f, 2.2f}, (i as float32 - 3.5f) * 0.12f));
+    }
+    return;
+}
+
+// A torch on a wall: an iron bracket, a flame, and its flickering light.
+def addTorch(scene: Scene&, r: Renderer&, lib: Library&, iron: int64, flame: int64, at: Vec3, out: Vec3, seed: float32) -> Result<void>
+{
+    attempt addProp(scene, r, lib, "cube", iron, boxAt(at - Vec3{0.0f, 0.4f, 0.0f} - out * 0.25f, Vec3{0.18f, 0.9f, 0.18f}));
+    attempt addProp(scene, r, lib, "sphere", flame, Transform{at, Quat{}, Vec3{0.2f, 0.32f, 0.2f}}, 0.0f, false);
+    let light = PointLight{Vec3{1.0f, 0.56f, 0.24f}, 14.0f, 2.2f};
+    scene.world.spawn(Torch{Name{"torch"}, Transform::at(at + out * 0.5f), light, Flicker{14.0f, 0.3f, 9.0f + seed, seed}});
+    return;
+}
+
+// The courtyard's show, along the keep's south side where the early afternoon sun gets past the walls: from west to
+// east, the spheres, the blocks, the helmet, the cars, and the characters.
+def addShow(scene: Scene&, r: Renderer&, lib: Library&) -> Result<void>
+{
+    let marble = attempt lib.material(r, "black marble", Surface{pattern: Pattern::Marble, color: srgb(24, 24, 28),
+                                                                 accent: srgb(190, 188, 184), roughness: 0.08f, seed: 3L});
+    attempt addSpheres(scene, r, lib, marble, Vec3{-17.0f, FLOOR, -47.0f});
+    attempt addBlocks(scene, r, lib, Vec3{-1.0f, FLOOR, -50.0f});
+
+    // the helmet on a marble pedestal under a spot light, dissolving
+    attempt addProp(scene, r, lib, "cube", marble, boxAt(Vec3{24.0f, FLOOR + 1.3f, -42.0f}, Vec3{1.8f, 2.6f, 1.8f}));
+    attempt addProp(scene, r, lib, "helmet", attempt helmetGold(r, lib), scaled(Vec3{24.0f, FLOOR + 3.7f, -42.0f}, PI, 0.8f), 0.5f,
+                    true, attempt addDissolve(scene, r));
+    scene.world.spawn(Spot{Name{"helmet spot"}, aim(Vec3{26.0f, FLOOR + 10.0f, -48.0f}, Vec3{24.0f, FLOOR + 3.7f, -42.0f}),
+                           SpotLight{Vec3{1.0f, 0.9f, 0.75f}, 60.0f, 4.0f, 0.93f, 0.9f}});
+
+    // two cars: one turning on a disc under three spot lights, one parked
+    let car = Vec3{45.0f, FLOOR, -47.0f};
+    let steel = attempt lib.named(r, "steel");
+    let red = attempt lib.material(r, "red paint", Surface{pattern: Pattern::Flakes, color: srgb(150, 8, 14), roughness: 0.14f,
+                                                           seed: 47L});
+    let blue = attempt lib.material(r, "blue paint", Surface{pattern: Pattern::Flakes, color: srgb(20, 46, 120), roughness: 0.2f,
+                                                             metallic: 0.3f, seed: 53L});
+    let disc = Transform{car + Vec3{0.0f, 0.02f, 0.0f}, Quat::axisAngle(Vec3{1.0f, 0.0f, 0.0f}, -PI * 0.5f), Vec3{2.5f, 2.5f, 0.5f}};
+    attempt addProp(scene, r, lib, "coin", steel, disc, 0.3f);
+    attempt addProp(scene, r, lib, "mclaren", red, scaled(car + Vec3{0.0f, 0.65f, 0.0f}, 0.6f, 1.2f), 0.3f);
+    let cool = Vec3{0.85f, 0.92f, 1.0f};
+    for (k, from in enumerate([Vec3{-7.0f, 9.0f, -6.0f}, Vec3{7.0f, 9.0f, -6.0f}, Vec3{0.0f, 10.0f, 7.0f}]))
+    {
+        scene.world.spawn(Spot{Name{f"car spot {k}"}, aim(car + from, car + Vec3{0.0f, 1.0f, 0.0f}), SpotLight{cool, 110.0f, 4.0f, 0.88f, 0.9f}});
+    }
+    attempt addProp(scene, r, lib, "koen", blue, scaled(Vec3{32.0f, FLOOR, -52.0f}, PI * 0.8f, 0.5f));
+
+    // the characters (the rigs whose clips play cleanly), and somewhere to sit
+    let white = attempt lib.material(r, "white plastic", Surface{color: srgb(232, 230, 226), roughness: 0.3f});
+    let denim = attempt lib.material(r, "denim", Surface{pattern: Pattern::Weave, color: srgb(52, 74, 116), accent: srgb(70, 90, 130),
+                                                         roughness: 0.9f, repeat: 64L, bump: 1.0f});
+    let tweed = attempt lib.material(r, "tweed", Surface{pattern: Pattern::Weave, color: srgb(120, 64, 40), accent: srgb(150, 120, 80),
+                                                         roughness: 0.95f, repeat: 48L, bump: 1.0f, seed: 5L});
+    attempt addCharacter(scene, r, "cyborg", steel, scaled(Vec3{54.0f, FLOOR, -40.0f}, -PI * 0.5f - 0.3f, 1.2f), 1.0f, 0.0f);
+    attempt addCharacter(scene, r, "dummy", white, scaled(Vec3{38.0f, FLOOR, -40.0f}, PI + 0.2f, 0.93f), 1.0f, 0.0f);
+    attempt addCharacter(scene, r, "dude", denim, scaled(Vec3{54.0f, FLOOR, -51.0f}, -PI * 0.5f + 0.4f, 0.37f), 1.0f, 0.0f);
+    attempt addCharacter(scene, r, "dude", tweed, scaled(Vec3{14.0f, FLOOR, -42.0f}, PI + 0.6f, 0.37f), 1.0f, 0.4f);
+    let oak = attempt lib.material(r, "oak", Surface{pattern: Pattern::Wood, color: srgb(170, 116, 68), accent: srgb(116, 72, 38),
+                                                     roughness: 0.55f, seed: 71L});
+    attempt addProp(scene, r, lib, "bench", oak, scaled(Vec3{8.0f, FLOOR, -39.0f}, PI, 0.5f));
+    attempt addProp(scene, r, lib, "bench", oak, scaled(Vec3{-6.0f, FLOOR, -39.0f}, PI, 0.5f));
+    attempt addProp(scene, r, lib, "table", oak, scaled(Vec3{52.0f, FLOOR, -60.0f}, 0.3f, 1.0f));
+    attempt addProp(scene, r, lib, "chair2", oak, scaled(Vec3{50.0f, FLOOR, -61.0f}, 1.2f, 0.5f));
+
+    // torches along the keep and the south wall
+    let iron = attempt lib.material(r, "iron", Surface{pattern: Pattern::Brushed, color: srgb(60, 58, 56), roughness: 0.55f, metallic: 1.0f});
+    let flame = attempt lib.material(r, "flame", Surface{color: srgb(255, 170, 80), glow: srgb(255, 150, 60), emission: 3.0f});
+    for (i in Range(5L))
+    {
+        let x = -30.0f + i as float32 * 13.5f;
+        attempt addTorch(scene, r, lib, iron, flame, Vec3{x, FLOOR + 4.5f, -37.4f}, Vec3{0.0f, 0.0f, -1.0f}, i as float32);
+    }
+    for (i in Range(6L))
+    {
+        let x = -38.0f + i as float32 * 16.0f;
+        attempt addTorch(scene, r, lib, iron, flame, Vec3{x, FLOOR + 4.5f, -72.3f}, Vec3{0.0f, 0.0f, 1.0f}, i as float32 + 0.5f);
+    }
+    for (z in [-52.0f, -40.0f])
+    {
+        attempt addTorch(scene, r, lib, iron, flame, Vec3{56.0f, FLOOR + 4.5f, z}, Vec3{-1.0f, 0.0f, 0.0f}, z);
+    }
+    return;
+}
+
+def buildCastle(r: Renderer&, view: View, hour: float32) -> Result<Scene>
+{
+    var scene: Scene;
+    var lib: Library;
+    attempt addCastle(scene, r, lib);
+    attempt addShow(scene, r, lib);
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    scene.setDaylight(Daylight{hour, radians(72.0f)});
+    // turned so that its sun is where the castle's is at 13:30, over the courtyard, if lower
+    attempt useEnvironment(scene, r, "kloofendal_48d_partly_cloudy_puresky", radians(-161.0f));
+    player(scene, view, 900.0f, 15.0f);
+    scene.environment.glow = 1.0f;
+    scene.environment.fogStart = 150.0f;
+    scene.environment.fogEnd = 900.0f;
+    scene.environment.fogThickness = 0.25f;
+    scene.environment.ambient = 0.65f;
+    r.shadowDistance = 220.0f;
+    return scene;
+}

@@ -1,0 +1,2069 @@
+// scenes::seoul - a back alley (a golmok) in Seoul, at night after rain. Small buildings of three to five floors,
+// clad in the tiles and brick slips of their kind, crowd a lane five meters wide that runs out onto a main street:
+// shops and restaurants open on the ground floor, lit from inside, under light-box signs; tall signs stand out from
+// the corners, one business above another; neon words in the windows and over the doors; cables strung overhead;
+// a street-food tent glowing orange; a convenience store's white light at the corner. The signs' words are real
+// Korean, drawn stroke by stroke (scenes::lettering), and every sign, lit window and shopfront is a rectangle light
+// (flame::ltc) on the wet asphalt. People walk up the lane and along the street, or stand about (scenes::people).
+//
+// The lane runs along +z from its far end (z = 0) to the main street (z = LENGTH), between facades at x = -WIDTH/2
+// (west) and x = WIDTH/2 (east). The buildings, their windows and signs, the shops' furniture, the tent, the poles
+// and their cables, and the paint on the road are made here; the rest of the street furniture is Poly Haven's.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import std::thread;
+import flame::math;
+import flame::content;
+import flame::scene;
+import flame::materials;
+import flame::renderer;
+import flame::gltf;
+import scenes::common;
+import scenes::lettering;
+import scenes::people;
+
+const WIDTH = 5.0f;              // the lane, wall to wall
+const LENGTH = 44.0f;            // from its far end to the main street
+const STREET = 14.0f;            // the main street, across the lane's end
+const GROUND_FLOOR = 4.0f;       // the shops' floor to the first floor above
+const STOREY = 3.1f;             // each floor above
+const REVEAL = 0.2f;             // how deep the windows are set in the walls
+
+def seoulViews() -> List<View>
+{
+    return [
+        View{Vec3{0.3f, 1.65f, 3.0f}, radians(0.0f), radians(4.0f), 1.05f},          // down the lane to the main street
+        View{Vec3{1.4f, 1.6f, 18.2f}, radians(-14.0f), radians(3.0f), 1.1f},          // up to the tent
+        View{Vec3{0.6f, 1.5f, 9.0f}, radians(-6.0f), radians(28.0f), 1.15f},          // up at the signs and the cables
+        View{Vec3{-3.0f, 1.7f, 54.0f}, radians(170.0f), radians(3.0f), 1.05f},        // from across the main street, back in
+        View{Vec3{0.5f, 18.5f, -6.5f}, radians(2.0f), radians(-36.0f), 1.0f},         // over the roofs, down into the lane
+    ];
+}
+
+// ---- colors (linear)
+
+def warmLight() -> Vec3 { return Vec3{1.0f, 0.68f, 0.38f}; }
+def coolLight() -> Vec3 { return Vec3{0.78f, 0.88f, 1.0f}; }
+def sodium() -> Vec3 { return Vec3{1.0f, 0.55f, 0.22f}; }
+
+// ---- building with quads and boxes
+
+// A quad from `corner` (its top left, seen from in front), `width` along `u` and `height` along `v` (down), facing
+// cross(u, v), with the uvs from (u0, v0) at the corner to (u1, v1) across from it (an atlas's rectangle).
+def addPanel(mesh: MeshData&, corner: Vec3, u: Vec3, v: Vec3, width: float32, height: float32, uv0: Vec2, uv1: Vec2)
+{
+    let base = mesh.vertices.len() as uint32;
+    let normal = normalize(cross(u, v));
+    for (k in Range(4L))
+    {
+        let across = k == 1L || k == 2L;
+        let down = k >= 2L;
+        let p = corner + u * (across ? width : 0.0f) + v * (down ? height : 0.0f);
+        mesh.vertices.append(StaticVertex{p, normal, u, v, Vec2{across ? uv1.x : uv0.x, down ? uv1.y : uv0.y}});
+        mesh.bounds.enclose(p);
+    }
+    for (i in [0u, 1u, 2u, 0u, 2u, 3u]) { mesh.indices.append(base + i); }
+}
+
+// A box round `c`, `x` and `y` its half sides (at right angles), `depth` its half depth along cross(x, y); all six
+// faces, textured by where they are (a repeat every `tile`), or without the front (+z) if `open`.
+def addCuboid(mesh: MeshData&, c: Vec3, x: Vec3, y: Vec3, depth: float32, tile: float32, open: bool = false)
+{
+    let X = normalize(x);
+    let Y = normalize(y);
+    let Z = normalize(cross(X, Y));
+    let z = Z * depth;
+    let w = length(x) * 2.0f;
+    let h = length(y) * 2.0f;
+    let d = depth * 2.0f;
+    if (!open) { addFace(mesh, c - x + y + z, X, -Y, w, h, tile); }    // +z
+    addFace(mesh, c + x + y - z, -X, -Y, w, h, tile);                  // -z
+    addFace(mesh, c + x + y + z, -Z, -Y, d, h, tile);                  // +x
+    addFace(mesh, c - x + y - z, Z, -Y, d, h, tile);                   // -x
+    addFace(mesh, c - x + y - z, X, Z, w, d, tile);                    // +y
+    addFace(mesh, c - x - y + z, X, -Z, w, d, tile);                   // -y
+}
+
+// A cylinder from `a` to `b`, `radius` round (no ends), `sides` sided.
+def addCylinder(mesh: MeshData&, a: Vec3, b: Vec3, radius: float32, sides: int64 = 8L, radiusB: float32 = -1.0f)
+{
+    let d = normalize(b - a);
+    let side = normalize(cross(d, absf(d.y) < 0.9f ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f}));
+    let other = cross(side, d);
+    let rb = radiusB < 0.0f ? radius : radiusB;
+    let base = mesh.vertices.len() as uint32;
+    let len = length(b - a);
+    for (i in Range(sides + 1L))
+    {
+        let angle = 2.0f * PI * i as float32 / sides as float32;
+        let n = side * cosf(angle) + other * sinf(angle);
+        for (end in [0L, 1L])
+        {
+            let p = end == 0L ? a + n * radius : b + n * rb;
+            mesh.vertices.append(StaticVertex{p, n, d, cross(n, d), Vec2{i as float32 / sides as float32 * 2.0f * radius * PI, end as float32 * len}});
+            mesh.bounds.enclose(p);
+        }
+    }
+    for (i in Range(sides))
+    {
+        let v = base + (i * 2L) as uint32;
+        for (o in [0u, 1u, 3u, 0u, 3u, 2u]) { mesh.indices.append(v + o); }
+    }
+}
+
+// ---- atlases: many small images (signs' faces, lit windows) in one material
+
+struct Atlas
+{
+    var image: Map;
+    var x: int64;
+    var y: int64;
+    var row: int64;         // the tallest image on the current shelf
+
+    static def make(size: int64) -> Atlas
+    {
+        var out = Atlas{Map{size, size}};
+        out.image.texels = List<uint8>::filled(0 as uint8, size * size * 4L);
+        return out;
+    }
+
+    // Copies `m` in (with a margin round it, of its own edge texels, against bleeding between neighbors in the
+    // smaller mip levels), and gives where it is: its uv rectangle's corners.
+    def add(m: const Map&) -> (Vec2, Vec2)
+    {
+        let pad = 8L;
+        let size = image.width;
+        if (x + m.width + 2L * pad > size) { x = 0L; y += row; row = 0L; }
+        if (y + m.height + 2L * pad > size)
+        {
+            eprint("flame: an atlas is full");
+            return (Vec2{0.0f, 0.0f}, Vec2{0.0f, 0.0f});
+        }
+        for (j in Range(-pad, m.height + pad))
+        {
+            for (i in Range(-pad, m.width + pad))
+            {
+                let si = i < 0L ? 0L : (i >= m.width ? m.width - 1L : i);
+                let sj = j < 0L ? 0L : (j >= m.height ? m.height - 1L : j);
+                let from = (sj * m.width + si) * 4L;
+                let to = ((y + pad + j) * size + x + pad + i) * 4L;
+                for (c in Range(4L)) { image.texels[to + c] = m.texels[from + c]; }
+            }
+        }
+        let uv0 = Vec2{(x + pad) as float32 / size as float32, (y + pad) as float32 / size as float32};
+        let uv1 = Vec2{(x + pad + m.width) as float32 / size as float32, (y + pad + m.height) as float32 / size as float32};
+        x += m.width + 2L * pad;
+        if (m.height + 2L * pad > row) { row = m.height + 2L * pad; }
+        return (uv0, uv1);
+    }
+
+    // The material: the atlas as its color and its glow, `roughness` all over.
+    def material(emission: float32, roughness: float32) -> MaterialImage
+    {
+        var out: MaterialImage;
+        out.albedo = image;
+        out.emissive = image;
+        out.normal = Map::filled(128 as uint8, 128 as uint8, 255 as uint8, 255 as uint8);
+        out.detail = Map::filled(0 as uint8, byte(roughness), 0 as uint8, 255 as uint8);
+        out.emission = emission;
+        return out;
+    }
+}
+
+// The mean color of an image, linear.
+def meanColor(m: const Map&) -> Vec3
+{
+    var sum = Vec3{};
+    let n = m.width * m.height;
+    for (i in Range(n))
+    {
+        sum = sum + Vec3{fromSrgb(m.texels[i * 4L]), fromSrgb(m.texels[i * 4L + 1L]), fromSrgb(m.texels[i * 4L + 2L])};
+    }
+    return sum / n as float32;
+}
+
+def fromSrgb(b: uint8) -> float32
+{
+    let c = b as float32 / 255.0f;
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+// sRGB from linear, for colors given in linear light.
+def toSrgb3(c: Vec3) -> Vec3 { return Vec3{toSrgb(c.x), toSrgb(c.y), toSrgb(c.z)}; }
+
+// A lit window's image: the room's light (brighter toward the ceiling's lamp), curtains at its sides, or blinds.
+def windowImage(light: Vec3, kind: int64, seed: int64) -> Map
+{
+    let size = 64L;
+    var out = Map{size, size};
+    out.texels = List<uint8>::withCapacity(size * size * 4L);
+    for (y in Range(size))
+    {
+        for (x in Range(size))
+        {
+            let u = (x as float32 + 0.5f) / size as float32;
+            let v = (y as float32 + 0.5f) / size as float32;
+            var c = light * (0.55f + 0.45f * (1.0f - v)) * (0.8f + 0.2f * (1.0f - absf(u - 0.5f) * 2.0f));
+            if (kind == 0L)     // curtains, drawn to the sides
+            {
+                let edge = minf(u, 1.0f - u);
+                let fold = 0.75f + 0.25f * sinf(u * 90.0f + seed as float32);
+                if (edge < 0.18f + 0.06f * hash2(seed, 0L, 3L)) { c = c * 0.45f * fold; }
+            }
+            else if (kind == 1L)    // blinds
+            {
+                if (fractf(v * 16.0f) < 0.3f) { c = c * 0.55f; }
+            }
+            pushColor(out.texels, toSrgb3(c), 1.0f);
+        }
+    }
+    return out;
+}
+
+// ---- the parts of the scene's look
+
+struct Looks
+{
+    var signs: Atlas;           // light boxes' faces and lettered windows: bright
+    var rooms: Atlas;           // lit windows and shops' insides: dimmer
+    var signMesh: MeshData;
+    var roomMesh: MeshData;
+    var insideMesh: MeshData;   // shops' walls, from the rooms' atlas but lit by their lamps rather than glowing
+    var glassMesh: MeshData;    // dark windows
+    var frameMesh: MeshData;    // window frames, sign boxes: aluminum
+    var neon: List<(Vec3, MeshData)>;   // tubes, by color
+    var parts: List<Part>;      // everything else made here, by material
+    var lights: List<(Transform, AreaLight)>;
+    var lamps: List<(Vec3, PointLight)>;
+    var spots: List<(Transform, SpotLight)>;
+    var faces: List<(String, (Vec2, Vec2), Vec3)>;  // the signs' faces made so far, by what they say and how
+    var standing: List<AABB>;   // the footprints of what stands in the lane and on the pavements (2 high): the
+                                // passers-by keep clear of them
+}
+
+// Something on the ground at `at`, `hx` and `hz` either side of it along x and z, for the passers-by to keep clear of.
+def stand(looks: Looks&, at: Vec3, hx: float32, hz: float32)
+{
+    looks.standing.append(AABB{Vec3{at.x - hx, 0.0f, at.z - hz}, Vec3{at.x + hx, 2.0f, at.z + hz}});
+}
+
+def signEmission() -> float32 { return 0.45f; }
+def roomEmission() -> float32 { return 0.32f; }
+
+// A light box's face: `words` in `ink` on `ground` (sRGB), across (or, `vertical`, down) it; and the light it gives,
+// its mean color times the atlas's brightness.
+def signFace(looks: Looks&, words: const String&, ground: Vec3, ink: Vec3, vertical: bool, w: int64, h: int64,
+             weight: float32 = 0.11f) -> ((Vec2, Vec2), Vec3)
+{
+    let key = f"{words} {ground.x} {ground.y} {ground.z} {ink.x} {ink.y} {ink.z} {vertical} {w} {h}";
+    for (k, rect, mean in looks.faces) { if (k == key) { return (rect, mean); } }
+    let image = painted(letter(words, vertical), w, h, ground, ink, weight, vertical ? 0.1f : 0.16f);
+    let rect = looks.signs.add(image);
+    let mean = meanColor(image);
+    looks.faces.append((key, rect, mean));
+    return (rect, mean);
+}
+
+// A rectangle light over a face: centered at `c`, facing `facing` (or, `twoSided`, both ways), `height` along `up`
+// (in its plane) and `width` across.
+def faceLight(looks: Looks&, c: Vec3, facing: Vec3, up: Vec3, width: float32, height: float32, color: Vec3,
+              intensity: float32, range: float32, twoSided: bool = false)
+{
+    let forward = normalize(facing);
+    var t = Transform{c, lookDirection(atan2f(forward.x, forward.z), asinf(clampf(forward.y, -1.0f, 1.0f)))};
+    // turned about its normal, to put its up along `up`
+    let u = t.up();
+    let want = normalize(up - forward * dot(up, forward));
+    t.orientation = Quat::axisAngle(forward, atan2f(dot(cross(u, want), forward), dot(u, want))) * t.orientation;
+    let peak = maxf(color.x, maxf(color.y, color.z));
+    looks.lights.append((t, AreaLight{color / maxf(peak, 1e-4f), intensity * peak, width, height, range, twoSided}));
+}
+
+// ---- a building's front
+
+// Where a building's front is, on one side of the lane: from `origin` (the foot of the wall at one end) `width`
+// along `across`, facing `out` (into the lane).
+struct Front
+{
+    var origin: Vec3;
+    var across: Vec3;
+    var out: Vec3;
+    var width: float32;
+
+    def at(a: float32, y: float32, d: float32 = 0.0f) -> Vec3
+    {
+        return origin + across * a + Vec3{0.0f, y, 0.0f} + out * d;
+    }
+    def up() -> Vec3 { return Vec3{0.0f, 1.0f, 0.0f}; }
+}
+
+// The west front of the lane from z0 to z1, and the east one.
+def westFront(z0: float32, z1: float32) -> Front
+{
+    return Front{Vec3{-WIDTH * 0.5f, 0.0f, z0}, Vec3{0.0f, 0.0f, 1.0f}, Vec3{1.0f, 0.0f, 0.0f}, z1 - z0};
+}
+
+def eastFront(z0: float32, z1: float32) -> Front
+{
+    return Front{Vec3{WIDTH * 0.5f, 0.0f, z1}, Vec3{0.0f, 0.0f, -1.0f}, Vec3{-1.0f, 0.0f, 0.0f}, z1 - z0};
+}
+
+// A wall's rectangle in the front's plane (`d` out from it), from a0 to a1 across and y0 to y1 up.
+def wallQuad(mesh: MeshData&, f: const Front&, a0: float32, y0: float32, a1: float32, y1: float32, tile: float32, d: float32 = 0.0f)
+{
+    if (a1 - a0 < 1e-3f || y1 - y0 < 1e-3f) { return; }
+    addFace(mesh, f.at(a0, y1, d), f.across, Vec3{0.0f, -1.0f, 0.0f}, a1 - a0, y1 - y0, tile);
+}
+
+// The sides of a hole in the wall, `depth` deep: its jambs, head and sill.
+def reveals(mesh: MeshData&, f: const Front&, a0: float32, y0: float32, a1: float32, y1: float32, depth: float32, tile: float32)
+{
+    let down = Vec3{0.0f, -1.0f, 0.0f};
+    addFace(mesh, f.at(a0, y1, 0.0f), -f.out, down, depth, y1 - y0, tile);         // left jamb, facing across
+    addFace(mesh, f.at(a1, y1, -depth), f.out, down, depth, y1 - y0, tile);        // right jamb
+    addFace(mesh, f.at(a0, y1, 0.0f), f.across, -f.out, a1 - a0, depth, tile);     // head, facing down
+    addFace(mesh, f.at(a0, y0, -depth), f.across, f.out, a1 - a0, depth, tile);    // sill, facing up
+}
+
+// What is behind a window.
+enum Pane
+{
+    Dark,       // glass, reflecting the lane
+    Warm,       // a home's light, curtained
+    Cool,       // an office's or a school's, behind blinds
+    Words       // a business's name across it, lit
+}
+
+struct Window
+{
+    var pane: Pane;
+    var words: String;          // for Words
+    var ground: Vec3;           // its colors, sRGB (Words)
+    var ink: Vec3;
+}
+
+// What a building's ground floor is.
+enum Kind
+{
+    Open,       // a shop or a restaurant, open and lit, its front all glass
+    Shutter,    // closed for the night behind a roller shutter
+    Door        // a door to the floors above, between walls
+}
+
+struct Shop
+{
+    var kind: Kind;
+    var name: String;           // its sign's words ("": none)
+    var ground: Vec3;           // the sign's colors (sRGB)
+    var ink: Vec3;
+    var light: Vec3 = Vec3{1.0f, 0.68f, 0.38f};     // its inside's light (linear)
+    var menu: List<String>;     // lines on the board on its back wall
+}
+
+// A tall sign standing out from a building's corner, the words down it on both sides.
+struct Tall { var words: String; var ground: Vec3; var ink: Vec3; }
+
+// Neon words on a building's front, `a` along it and `y` up (their middle), `size` tall.
+struct Neon { var words: String; var color: Vec3; var a: float32; var y: float32; var size: float32; }
+
+// A building, its front on the lane (or the main street).
+struct Building
+{
+    var front: Front;
+    var floors: int64;              // above the ground floor
+    var facade: String;             // its texture set, and how big a repeat of it is
+    var tile: float32;
+    var windows: List<String>;      // per floor above the ground floor, its windows left to right: D dark, W warm,
+                                    // C cool, or a, b... one of `lettered`
+    var lettered: List<Window>;
+    var shop: Shop;
+    var shopFrom: float32;          // where along the front its shop's front starts and ends (0, 0: the whole front
+    var shopTo: float32;            // between its piers; a corner's, short of the other front's shop behind it)
+    var talls: List<Tall>;          // stacked up its corner, from the first floor
+    var open: int64;                // which of its walls behind the front aren't there (where another building's
+                                    // front is, round a corner): 1 its side at the front's start, 2 at its end
+    var tallsFar: bool;             // at the front's far end (else its near one)
+    var neons: List<Neon>;
+
+    def window(floor: int64, i: int64) -> Window
+    {
+        let c = windows[floor].cstr()[i] as int64;
+        if (c == 68L) { return Window{Pane::Dark}; }
+        if (c == 87L) { return Window{Pane::Warm}; }
+        if (c == 67L) { return Window{Pane::Cool}; }
+        return lettered[c - 97L];
+    }
+}
+
+// A window frame: aluminum round the hole, and a mullion down its middle.
+def addFrame(looks: Looks&, f: const Front&, a0: float32, y0: float32, a1: float32, y1: float32, depth: float32)
+{
+    let t = 0.035f;
+    let d = -depth + 0.04f;
+    let mid = (a0 + a1) * 0.5f;
+    let across = f.across * 0.5f;
+    let up = Vec3{0.0f, 0.5f, 0.0f};
+    addCuboid(looks.frameMesh, f.at(mid, y1 - t, d), across * (a1 - a0), up * (t * 2.0f), 0.03f, 1.0f);
+    addCuboid(looks.frameMesh, f.at(mid, y0 + t, d), across * (a1 - a0), up * (t * 2.0f), 0.03f, 1.0f);
+    for (a in [a0 + t, mid, a1 - t]) { addCuboid(looks.frameMesh, f.at(a, (y0 + y1) * 0.5f, d), across * (t * 2.0f), up * (y1 - y0), 0.03f, 1.0f); }
+}
+
+// The window's glass, or its lit room, or its lettering: a quad set in the hole.
+def addPane(looks: Looks&, f: const Front&, a0: float32, y0: float32, a1: float32, y1: float32, depth: float32,
+            w: const Window&, seed: int64)
+{
+    let corner = f.at(a0, y1, -depth + 0.01f);
+    let down = Vec3{0.0f, -1.0f, 0.0f};
+    match w.pane
+    {
+        Pane::Dark => { addPanel(looks.glassMesh, corner, f.across, down, a1 - a0, y1 - y0, Vec2{0.0f, 0.0f}, Vec2{1.0f, 1.0f}); }
+        Pane::Words =>
+        {
+            let (rect, mean) = signFace(looks, w.words, w.ground, w.ink, false, 256L, 128L, 0.12f);
+            addPanel(looks.signMesh, corner, f.across, down, a1 - a0, y1 - y0, rect.0, rect.1);
+            faceLight(looks, f.at((a0 + a1) * 0.5f, (y0 + y1) * 0.5f, -depth + 0.02f), f.out, Vec3{0.0f, 1.0f, 0.0f},
+                      a1 - a0, y1 - y0, mean, signEmission() * 5.0f * 0.6f, 9.0f);
+        }
+        _ =>
+        {
+            let cool = w.pane == Pane::Cool;
+            let light = cool ? coolLight() * (0.7f + 0.3f * hash2(seed, 1L, 5L)) : warmLight() * (0.6f + 0.4f * hash2(seed, 2L, 5L));
+            let rect = looks.rooms.add(windowImage(light, cool ? 1L : 0L, seed));
+            addPanel(looks.roomMesh, corner, f.across, down, a1 - a0, y1 - y0, rect.0, rect.1);
+            faceLight(looks, f.at((a0 + a1) * 0.5f, (y0 + y1) * 0.5f, -depth + 0.02f), f.out, Vec3{0.0f, 1.0f, 0.0f},
+                      a1 - a0, y1 - y0, light * 0.7f, roomEmission() * 5.0f * 0.6f, 7.0f);
+        }
+    }
+}
+
+// A building's front above the ground floor: each floor's wall round its windows (set in, framed), a band at each
+// floor's slab, and the parapet at the top.
+def addUpperFront(b: Batches&, looks: Looks&, bd: const Building&, seed: int64)
+{
+    let f = bd.front;
+    var wall: MeshData;
+    var trim: MeshData;
+    let top = GROUND_FLOOR + bd.floors as float32 * STOREY;
+    for (floor in Range(bd.floors))
+    {
+        let base = GROUND_FLOOR + floor as float32 * STOREY;
+        let sill = base + 0.9f;
+        let head = base + 2.4f;
+        let n = bd.windows[floor].len();
+        // windows spread evenly, each up to 2.2 wide
+        let bay = f.width / maxf(n as float32, 1.0f);
+        let w = minf(bay - 0.9f, 2.2f);
+        var last = 0.0f;
+        wallQuad(wall, f, 0.0f, base, f.width, sill, bd.tile);
+        wallQuad(wall, f, 0.0f, head, f.width, base + STOREY, bd.tile);
+        for (i in Range(n))
+        {
+            let mid = bay * (i as float32 + 0.5f);
+            let a0 = mid - w * 0.5f;
+            let a1 = mid + w * 0.5f;
+            wallQuad(wall, f, last, sill, a0, head, bd.tile);
+            reveals(wall, f, a0, sill, a1, head, REVEAL, bd.tile);
+            addFrame(looks, f, a0, sill, a1, head, REVEAL);
+            addPane(looks, f, a0, sill, a1, head, REVEAL, bd.window(floor, i), seed * 31L + floor * 7L + i);
+            last = a1;
+        }
+        wallQuad(wall, f, last, sill, f.width, head, bd.tile);
+        // the slab's band
+        addCuboid(trim, f.at(f.width * 0.5f, base + 0.09f, 0.03f), f.across * (f.width * 0.5f), Vec3{0.0f, 0.09f, 0.0f}, 0.04f, 2.0f);
+    }
+    // the parapet's coping
+    addCuboid(trim, f.at(f.width * 0.5f, top + 0.06f, 0.0f), f.across * (f.width * 0.5f + 0.02f), Vec3{0.0f, 0.06f, 0.0f}, 0.1f, 2.0f);
+    b.add(facadeRecipe(bd.facade), wall, Mat4::identity());
+    b.add(trimRecipe(), trim, Mat4::identity());
+}
+
+// A building's roof, 12 meters back from its front: flat, painted green or left grey; its sides and back (seen over
+// lower neighbors, and from above); and what stands on it: a water tank, the stairs' hut, air conditioners.
+def addRoof(b: Batches&, looks: Looks&, models: Models&, bd: const Building&, seed: int64) -> Result<void>
+{
+    let f = bd.front;
+    let top = GROUND_FLOOR + bd.floors as float32 * STOREY;
+    let deep = 12.0f;
+    let up = up3();
+    var walls: MeshData;
+    if ((bd.open & 1L) == 0L) { addFace(walls, f.at(0.0f, top, -deep), f.out, -up, deep, top, bd.tile); }
+    if ((bd.open & 2L) == 0L) { addFace(walls, f.at(f.width, top, 0.0f), -f.out, -up, deep, top, bd.tile); }
+    addFace(walls, f.at(f.width, top, -deep), -f.across, -up, f.width, top, bd.tile);
+    b.add(facadeRecipe(bd.facade), walls, Mat4::identity());
+    let green = hash2(seed, 1L, 2L) < 0.55f;
+    let roof = green ? part(looks, "roof green", Surface{pattern: Pattern::Stucco, color: srgb(66, 118, 86), roughness: 0.55f}, 128L)
+                     : part(looks, "roof grey", Surface{pattern: Pattern::Stucco, color: srgb(118, 118, 114), roughness: 0.8f}, 128L);
+    addFace(looks.parts[roof].mesh, f.at(0.0f, top, -deep), f.across, f.out, f.width, deep, 2.0f);
+    // the stairs' hut, its door
+    var hut: MeshData;
+    let hutAt = f.at(1.5f, top + 1.15f, -3.8f);
+    addCuboid(hut, hutAt, f.across * 1.2f, up * 1.15f, 1.3f, 2.0f);
+    b.add(trimRecipe(), hut, Mat4::identity());
+    let door = part(looks, "roof doors", paint(srgb(70, 74, 82), 0.45f));
+    addPanel(looks.parts[door].mesh, f.at(1.1f, top + 2.0f, -3.8f + 1.31f), f.across, -up, 0.85f, 2.0f, Vec2{0.0f, 0.0f}, Vec2{1.0f, 1.0f});
+    // a water tank on a stand
+    if (hash2(seed, 3L, 4L) < 0.7f)
+    {
+        let tank = hash2(seed, 5L, 6L) < 0.5f ? part(looks, "stainless", stainless())
+                                              : part(looks, "blue tanks", plastic(srgb(40, 90, 170)));
+        let c = f.at(f.width * 0.68f, top, -deep * 0.55f);
+        let stand = part(looks, "galvanized", Surface{pattern: Pattern::Brushed, color: srgb(128, 132, 136), roughness: 0.5f, metallic: 1.0f});
+        addCuboid(looks.parts[stand].mesh, c + up * 0.2f, Vec3{0.75f, 0.0f, 0.0f}, up * 0.2f, 0.75f, 1.0f);
+        addCylinder(looks.parts[tank].mesh, c + up * 0.4f, c + up * 1.8f, 0.72f, 16L);
+        addDisc(looks.parts[tank].mesh, c + up * 1.8f, up, 0.72f, 16L);
+    }
+    // air conditioners on the roof
+    for (i in Range(1L + (hash2(seed, 7L, 8L) * 2.5f) as int64))
+    {
+        attempt placeNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit",
+                          onFront(f, f.width * (0.3f + 0.22f * i as float32), top + 0.32f, -deep + 1.0f, PI));
+    }
+    return;
+}
+
+// The matrix whose columns are x, y and z, at p.
+def basis(x: Vec3, y: Vec3, z: Vec3, p: Vec3) -> Mat4
+{
+    var m = Mat4::identity();
+    for (i, v in [(0L, x), (1L, y), (2L, z), (3L, p)])
+    {
+        m.set(0L, i, v.x);
+        m.set(1L, i, v.y);
+        m.set(2L, i, v.z);
+    }
+    return m;
+}
+
+// The shop's inside, behind its open front: a room `deep` meters back with its back wall's menu board, its sides
+// and ceiling lit, a tiled floor; aluminum mullions across the front; and its light out onto the lane (a rectangle
+// light filling the front) and on its floor (a lamp).
+def addInside(b: Batches&, looks: Looks&, f: const Front&, a0: float32, a1: float32, head: float32, inset: float32,
+              shop: const Shop&, seed: int64)
+{
+    let deep = 4.0f;
+    let top = head + 0.3f;
+    let d0 = -inset;
+    let d1 = -inset - deep;
+    let down = Vec3{0.0f, -1.0f, 0.0f};
+    let w = a1 - a0;
+    // the back wall
+    let back = looks.rooms.add(insideImage(shop, w, top, seed));
+    addPanel(looks.insideMesh, f.at(a0, top, d1), f.across, down, w, top, back.0, back.1);
+    // the sides (facing in) and the ceiling (its light panels the one thing glowing)
+    let side = looks.rooms.add(windowImage(wallColor(shop.light), 2L, seed));
+    addPanel(looks.insideMesh, f.at(a0, top, d0), -f.out, down, deep, top, side.0, side.1);
+    addPanel(looks.insideMesh, f.at(a1, top, d1), f.out, down, deep, top, side.0, side.1);
+    let ceiling = looks.rooms.add(ceilingImage(shop.light));
+    addPanel(looks.roomMesh, f.at(a0, top, d0), f.across, -f.out, w, deep, ceiling.0, ceiling.1);
+    // the floor
+    var floor: MeshData;
+    addFace(floor, f.at(a0, 0.02f, d1), f.across, f.out, w, deep, 0.6f);
+    b.add(madeRecipe(String("shop floor"), makeSurface(Surface{pattern: Pattern::Tiles, color: srgb(200, 196, 188),
+                                                               accent: srgb(150, 146, 140), roughness: 0.25f, repeat: 2L}, 128L)),
+          floor, Mat4::identity(), false);
+    addFurniture(looks, f, a0, a1, d0, deep, shop, seed);
+    // the front's frame: a mullion every meter or so, a transom over the door's height
+    let n = maxf(floorf(w / 1.3f), 1.0f) as int64;
+    let up = Vec3{0.0f, 1.0f, 0.0f};
+    for (i in Range(n + 1L))
+    {
+        let a = a0 + w * i as float32 / n as float32;
+        addCuboid(looks.frameMesh, f.at(a, head * 0.5f, d0 + 0.05f), f.across * 0.03f, up * (head * 0.5f), 0.04f, 1.0f);
+    }
+    addCuboid(looks.frameMesh, f.at((a0 + a1) * 0.5f, 2.2f, d0 + 0.05f), f.across * (w * 0.5f), up * 0.03f, 0.04f, 1.0f);
+    addCuboid(looks.frameMesh, f.at((a0 + a1) * 0.5f, 0.05f, d0 + 0.05f), f.across * (w * 0.5f), up * 0.05f, 0.05f, 1.0f);
+    // its light
+    faceLight(looks, f.at((a0 + a1) * 0.5f, head * 0.5f, d0 + 0.1f), f.out, up, w, head, shop.light, 0.8f, 9.0f);
+    let lamps = maxf(floorf(w / 3.5f + 0.5f), 1.0f) as int64;
+    for (i in Range(lamps))
+    {
+        let a = a0 + w * (i as float32 + 0.5f) / lamps as float32;
+        looks.lamps.append((f.at(a, top - 0.5f, d0 - deep * 0.45f), PointLight{shop.light, 5.0f, 0.9f}));
+    }
+}
+
+// A shop's walls' color (linear): pale, a little of its light's.
+def wallColor(light: Vec3) -> Vec3 { return mix3(Vec3{0.6f, 0.6f, 0.58f}, light * 0.6f, 0.3f); }
+
+// A shop's back wall: lit, with a dark menu board of `menu`'s lines (or, without one, shelves of goods).
+def insideImage(shop: const Shop&, w: float32, h: float32, seed: int64) -> Map
+{
+    let height = 128L;
+    let width = minf(maxf(height as float32 * w / h, 64.0f), 512.0f) as int64;
+    var out = filledMap(width, height, toSrgb3(wallColor(shop.light)));
+    let rows = shop.menu.len();
+    if (rows > 0L)
+    {
+        // the board, a little above the middle
+        let bx = (width as float32 * 0.12f) as int64;
+        let bw = width - 2L * bx;
+        let by = (height as float32 * 0.18f) as int64;
+        let bh = (height as float32 * 0.42f) as int64;
+        fillRect(out, bx, by, bw, bh, srgb(28, 24, 20));
+        for (i in Range(rows))
+        {
+            let lh = bh as float32 / rows as float32;
+            paintInto(out, letter(shop.menu[i]), bx as float32 + 6.0f, by as float32 + lh * i as float32 + lh * 0.15f,
+                      bw as float32 - 12.0f, lh * 0.7f, srgb(250, 240, 210), 0.1f);
+        }
+    }
+    else
+    {
+        // shelves of goods, in every color
+        for (shelf in Range(5L))
+        {
+            let y = 20L + shelf * 20L;
+            fillRect(out, 0L, y + 14L, width, 3L, srgb(200, 200, 205));
+            var x = 2L;
+            while (x < width - 6L)
+            {
+                let k = hash2(x, shelf, seed);
+                let c = Vec3{0.3f + 0.7f * hash2(x, shelf, seed + 1L), 0.3f + 0.7f * hash2(x, shelf, seed + 2L), 0.3f + 0.7f * k};
+                let bw = 3L + (k * 5.0f) as int64;
+                fillRect(out, x, y + 4L - (k * 4.0f) as int64, bw, 10L + (k * 4.0f) as int64, c);
+                x += bw + 1L;
+            }
+        }
+    }
+    return out;
+}
+
+def fillRect(m: Map&, x: int64, y: int64, w: int64, h: int64, color: Vec3)
+{
+    for (j in Range(maxi(y, 0L), mini(y + h, m.height)))
+    {
+        for (i in Range(maxi(x, 0L), mini(x + w, m.width)))
+        {
+            let at = (j * m.width + i) * 4L;
+            m.texels[at] = srgbByte(fromSrgbF(color.x));
+            m.texels[at + 1L] = srgbByte(fromSrgbF(color.y));
+            m.texels[at + 2L] = srgbByte(fromSrgbF(color.z));
+        }
+    }
+}
+
+def mini(a: int64, b: int64) -> int64 { return a < b ? a : b; }
+def maxi(a: int64, b: int64) -> int64 { return a > b ? a : b; }
+
+// A ceiling of light panels.
+def ceilingImage(light: Vec3) -> Map
+{
+    var out = filledMap(32L, 32L, toSrgb3(light * 0.5f));
+    fillRect(out, 4L, 10L, 24L, 4L, toSrgb3(light * 1.4f));
+    fillRect(out, 4L, 20L, 24L, 4L, toSrgb3(light * 1.4f));
+    return out;
+}
+
+// A building's ground floor: piers at its ends and a band over its front, the front set in between them (a shop
+// open and lit, a roller shutter, or a door), and its sign.
+def addGroundFloor(b: Batches&, looks: Looks&, bd: const Building&, seed: int64)
+{
+    let f = bd.front;
+    var wall: MeshData;
+    let pier = 0.35f;
+    let head = 2.9f;
+    let a0 = bd.shopFrom > 0.0f ? bd.shopFrom : pier;
+    let a1 = bd.shopTo > 0.0f ? bd.shopTo : f.width - pier;
+    let inset = 0.3f;
+    wallQuad(wall, f, 0.0f, 0.0f, a0, GROUND_FLOOR, bd.tile);
+    wallQuad(wall, f, a1, 0.0f, f.width, GROUND_FLOOR, bd.tile);
+    wallQuad(wall, f, a0, head, a1, GROUND_FLOOR, bd.tile);
+    reveals(wall, f, a0, 0.0f, a1, head, inset, bd.tile);
+    let up = Vec3{0.0f, 1.0f, 0.0f};
+    match bd.shop.kind
+    {
+        Kind::Open => { addInside(b, looks, f, a0, a1, head, inset, bd.shop, seed); }
+        Kind::Shutter =>
+        {
+            var shutter: MeshData;
+            wallQuad(shutter, f, a0, 0.0f, a1, head - 0.35f, 2.0f, -inset);
+            b.add(Recipe{key: String("shutter"), set: String("painted_metal_shutter")}, shutter, Mat4::identity());
+            // its box, rolled up under the head
+            addCuboid(looks.frameMesh, f.at((a0 + a1) * 0.5f, head - 0.18f, -inset + 0.05f), f.across * ((a1 - a0) * 0.5f),
+                      up * 0.18f, 0.12f, 1.0f);
+        }
+        Kind::Door =>
+        {
+            // a wall with a door in its middle, and a lamp over it
+            let mid = (a0 + a1) * 0.5f;
+            wallQuad(wall, f, a0, 0.0f, mid - 0.55f, head, bd.tile, -inset);
+            wallQuad(wall, f, mid + 0.55f, 0.0f, a1, head, bd.tile, -inset);
+            wallQuad(wall, f, mid - 0.55f, 2.2f, mid + 0.55f, head, bd.tile, -inset);
+            var door: MeshData;
+            wallQuad(door, f, mid - 0.55f, 0.0f, mid + 0.55f, 2.2f, 1.1f, -inset);
+            b.add(madeRecipe(String("door"), makeSurface(Surface{pattern: Pattern::Brushed, color: srgb(90, 64, 48),
+                                                                 roughness: 0.45f, metallic: 0.6f}, 64L)), door, Mat4::identity());
+            looks.lamps.append((f.at(mid, 2.55f, -0.1f), PointLight{warmLight(), 2.5f, 0.8f}));
+        }
+    }
+    b.add(facadeRecipe(bd.facade), wall, Mat4::identity());
+    if (bd.shop.name.len() > 0L) { addFascia(looks, f, bd.shop); }
+}
+
+// The light box over a shopfront: its body, its face lettered, and its light.
+def addFascia(looks: Looks&, f: const Front&, shop: const Shop&)
+{
+    let a0 = 0.15f;
+    let a1 = f.width - 0.15f;
+    let y0 = 2.98f;
+    let y1 = 3.92f;
+    let out = 0.3f;
+    let up = Vec3{0.0f, 1.0f, 0.0f};
+    let w = a1 - a0;
+    let h = y1 - y0;
+    addCuboid(looks.frameMesh, f.at((a0 + a1) * 0.5f, (y0 + y1) * 0.5f, out * 0.5f), f.across * (w * 0.5f), up * (h * 0.5f),
+              out * 0.5f, 1.0f, true);
+    let texels = minf(128.0f * w / h, 1024.0f) as int64;
+    let (rect, mean) = signFace(looks, shop.name, shop.ground, shop.ink, false, texels, 128L, 0.12f);
+    addPanel(looks.signMesh, f.at(a0 + 0.04f, y1 - 0.04f, out + 0.002f), f.across, -up, w - 0.08f, h - 0.08f, rect.0, rect.1);
+    faceLight(looks, f.at((a0 + a1) * 0.5f, (y0 + y1) * 0.5f, out + 0.01f), f.out, up, w, h, mean, signEmission() * 5.0f, 11.0f);
+}
+
+// The tall signs up a building's corner, one over another from just above the ground floor, each as tall as its
+// words need: a box standing out from the wall, lettered both sides, lit both ways.
+def addTalls(looks: Looks&, bd: const Building&)
+{
+    let f = bd.front;
+    let a = bd.tallsFar ? f.width - 0.3f : 0.3f;
+    let up = Vec3{0.0f, 1.0f, 0.0f};
+    var y = GROUND_FLOOR + 0.3f;
+    let wide = 0.7f;
+    let from = 0.2f;
+    for (t in bd.talls)
+    {
+        let count = codePoints(t.words).len() as float32;
+        let h = 0.35f + count * 0.62f;
+        let c = f.at(a, y + h * 0.5f, from + wide * 0.5f);
+        addCuboid(looks.frameMesh, c, f.out * (wide * 0.5f), up * (h * 0.5f), 0.13f, 1.0f);
+        let (rect, mean) = signFace(looks, t.words, t.ground, t.ink, true, 128L, (128.0f * h / wide) as int64, 0.12f);
+        // a face each side: seen from either way, read top to bottom
+        addPanel(looks.signMesh, c + f.across * 0.132f + up * (h * 0.5f - 0.04f) + f.out * (wide * 0.5f - 0.04f), -f.out, -up,
+                 wide - 0.08f, h - 0.08f, rect.0, rect.1);
+        addPanel(looks.signMesh, c - f.across * 0.132f + up * (h * 0.5f - 0.04f) - f.out * (wide * 0.5f - 0.04f), f.out, -up,
+                 wide - 0.08f, h - 0.08f, rect.0, rect.1);
+        faceLight(looks, c, f.across, up, wide, h, mean, signEmission() * 5.0f, 10.0f, true);
+        // a bracket to the wall
+        addCuboid(looks.frameMesh, f.at(a, y + h * 0.5f, from * 0.5f), f.out * (from * 0.5f), up * (h * 0.4f), 0.03f, 1.0f);
+        y += h + 0.25f;
+    }
+}
+
+// Neon words on a building's front: glass tubes bent along them, and the light they give round about (a rectangle
+// as big as the words, as bright as the tubes in it are, spread over it).
+def addNeons(looks: Looks&, bd: const Building&)
+{
+    let f = bd.front;
+    let radius = 0.012f;
+    for (n in bd.neons)
+    {
+        let l = letter(n.words);
+        let at = basis(f.across, Vec3{0.0f, 1.0f, 0.0f}, -f.out, f.at(n.a, n.y, 0.06f));
+        var found = -1L;
+        for (i in Range(looks.neon.len())) { if (nearv(looks.neon[i].0, n.color)) { found = i; } }
+        if (found < 0L)
+        {
+            looks.neon.append((n.color, MeshData{}));
+            found = looks.neon.len() - 1L;
+        }
+        addNeon(looks.neon[found].1, l, n.size, radius, at);
+        // how much of the rectangle the tubes cover
+        var length = 0.0f;
+        for (s in l.lines) { for (k in Range(s.len() - 1L)) { length += distance2(s[k], s[k + 1L]); } }
+        let w = l.width * n.size + 0.1f;
+        let h = l.height * n.size + 0.1f;
+        let cover = 2.0f * radius * length * n.size / (w * h);
+        faceLight(looks, f.at(n.a, n.y, 0.08f), f.out, Vec3{0.0f, 1.0f, 0.0f}, w, h, n.color, neonEmission() * 5.0f * cover * 2.0f, 8.0f);
+    }
+}
+
+def distance2(a: Vec2, b: Vec2) -> float32 { return sqrtf((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
+
+def neonEmission() -> float32 { return 3.0f; }
+
+// (glazed tiles' mirror images, broken up by their tilt from tile to tile, would only speckle: a little rougher)
+def facadeRecipe(set: const String&) -> Recipe { return Recipe{key: set.copy(), set: set.copy(), parallax: 0.01f, rougher: 0.5f}; }
+def trimRecipe() -> Recipe { return Recipe{key: String("trim"), set: String("concrete_wall_008"), size: String("1k")}; }
+
+// ---- things made here: shops' furniture, the tent, poles and cables, paint on the road
+
+// A material made here (by makeSurface) and what's drawn with it.
+struct Part
+{
+    var name: String;
+    var surface: Surface;
+    var size: int64;
+    var shadows: bool;
+    var mesh: MeshData;
+}
+
+// The index of the part called `name` in `looks`, made the first time it's asked for.
+def part(looks: Looks&, name: const String&, surface: Surface, size: int64 = 32L, shadows: bool = false) -> int64
+{
+    for (i in Range(looks.parts.len())) { if (looks.parts[i].name == name) { return i; } }
+    looks.parts.append(Part{name.copy(), surface, size, shadows});
+    return looks.parts.len() - 1L;
+}
+
+def part(looks: Looks&, name: int8*, surface: Surface, size: int64 = 32L, shadows: bool = false) -> int64
+{
+    return part(looks, String(name), surface, size, shadows);
+}
+
+def at3(x: float32, y: float32, z: float32) -> Vec3 { return Vec3{x, y, z}; }
+
+def plastic(color: Vec3) -> Surface { return Surface{color: color, roughness: 0.42f}; }
+def paint(color: Vec3, roughness: float32 = 0.5f) -> Surface { return Surface{color: color, roughness: roughness}; }
+def glowing(color: Vec3, emission: float32) -> Surface { return Surface{color: color, glow: color, emission: emission, roughness: 0.3f}; }
+def stainless() -> Surface
+{
+    return Surface{pattern: Pattern::Brushed, color: srgb(200, 202, 206), roughness: 0.3f, metallic: 1.0f};
+}
+
+def up3() -> Vec3 { return Vec3{0.0f, 1.0f, 0.0f}; }
+
+// A disc round `c` facing `n`, `radius` round.
+def addDisc(mesh: MeshData&, c: Vec3, n: Vec3, radius: float32, sides: int64 = 12L)
+{
+    let side = normalize(cross(n, absf(n.y) < 0.9f ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f}));
+    let other = cross(n, side);
+    let base = mesh.vertices.len() as uint32;
+    mesh.vertices.append(StaticVertex{c, n, side, other, Vec2{0.5f, 0.5f}});
+    for (i in Range(sides + 1L))
+    {
+        let angle = 2.0f * PI * i as float32 / sides as float32;
+        let p = c + (side * cosf(angle) + other * sinf(angle)) * radius;
+        mesh.vertices.append(StaticVertex{p, n, side, other, Vec2{0.5f + 0.5f * cosf(angle), 0.5f + 0.5f * sinf(angle)}});
+        mesh.bounds.enclose(p);
+    }
+    for (i in Range(sides))
+    {
+        mesh.indices.append(base);
+        mesh.indices.append(base + (i + 1L) as uint32);
+        mesh.indices.append(base + (i + 2L) as uint32);
+    }
+}
+
+// A ball round `c`.
+def addBall(mesh: MeshData&, c: Vec3, radius: float32, rings: int64 = 6L, sides: int64 = 10L)
+{
+    let base = mesh.vertices.len() as uint32;
+    for (i in Range(rings + 1L))
+    {
+        let theta = PI * i as float32 / rings as float32;
+        for (j in Range(sides + 1L))
+        {
+            let phi = 2.0f * PI * j as float32 / sides as float32;
+            let n = Vec3{sinf(theta) * cosf(phi), cosf(theta), sinf(theta) * sinf(phi)};
+            let p = c + n * radius;
+            mesh.vertices.append(StaticVertex{p, n, Vec3{-sinf(phi), 0.0f, cosf(phi)}, Vec3{0.0f, -1.0f, 0.0f},
+                                              Vec2{j as float32 / sides as float32, i as float32 / rings as float32}});
+            mesh.bounds.enclose(p);
+        }
+    }
+    for (i in Range(rings))
+    {
+        for (j in Range(sides))
+        {
+            let v = base + (i * (sides + 1L) + j) as uint32;
+            let below = v + (sides + 1L) as uint32;
+            for (k in [v, v + 1u, below + 1u, v, below + 1u, below]) { mesh.indices.append(k); }
+        }
+    }
+}
+
+// A quad through four points (seen from in front: from the top left, round clockwise), its uvs the atlas's
+// rectangle from uv0 (at p0) to uv1 (at p2).
+def addQuad(mesh: MeshData&, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, uv0: Vec2, uv1: Vec2)
+{
+    let base = mesh.vertices.len() as uint32;
+    let u = normalize(p1 - p0);
+    let v = normalize(p3 - p0);
+    let n = normalize(cross(p1 - p0, p3 - p0));
+    for (p, uv in [(p0, uv0), (p1, Vec2{uv1.x, uv0.y}), (p2, uv1), (p3, Vec2{uv0.x, uv1.y})])
+    {
+        mesh.vertices.append(StaticVertex{p, n, u, v, uv});
+        mesh.bounds.enclose(p);
+    }
+    for (i in [0u, 1u, 2u, 0u, 2u, 3u]) { mesh.indices.append(base + i); }
+}
+
+// A cable hung from `a` to `b`, sagging `sag` at its middle.
+def addCable(mesh: MeshData&, a: Vec3, b: Vec3, sag: float32, radius: float32 = 0.014f)
+{
+    let n = 12L;
+    var last = a;
+    for (i in Range(1L, n + 1L))
+    {
+        let t = i as float32 / n as float32;
+        let p = lerp(a, b, t) - Vec3{0.0f, sag * 4.0f * t * (1.0f - t), 0.0f};
+        addCylinder(mesh, last, p, radius, 4L);
+        last = p;
+    }
+}
+
+// The matrix placing a model (which faces -z) on front `f`: `a` along it, `y` up, `d` out from it, facing out (turned
+// `yaw` more).
+def onFront(f: const Front&, a: float32, y: float32, d: float32 = 0.0f, yaw: float32 = 0.0f) -> Mat4
+{
+    return placed(f.at(a, y, d), atan2f(-f.out.x, -f.out.z) + yaw);
+}
+
+// ---- Poly Haven's models
+
+// How material `index` of model `model` is drawn: as it comes.
+def propRecipe(models: const Models&, model: int64, index: int64) -> Recipe
+{
+    return Recipe{key: f"{models.names[model]}/{index}", source: models.models[model].materials[index]};
+}
+
+// The whole of a model, placed by `at`.
+def placeModel(b: Batches&, models: Models&, name: int8*, at: const Mat4&, shadows: bool = true) -> Result<void>
+{
+    let m = attempt models.load(String(name));
+    for (p in models.models[m].parts)
+    {
+        if (p.material < 0L) { continue; }
+        b.add(propRecipe(models, m, p.material), p.mesh, at, shadows);
+    }
+    return;
+}
+
+// A model on the ground (placeModel), its footprint kept clear by the passers-by.
+def placeStanding(b: Batches&, looks: Looks&, models: Models&, name: int8*, at: const Mat4&) -> Result<void>
+{
+    attempt placeModel(b, models, name, at);
+    let m = attempt models.load(String(name));
+    var box: AABB;
+    for (p in models.models[m].parts)
+    {
+        let lo = p.mesh.bounds.lo;
+        let hi = p.mesh.bounds.hi;
+        for (k in Range(8L))
+        {
+            box.enclose(at.transformPoint(Vec3{(k & 1L) != 0L ? hi.x : lo.x, (k & 2L) != 0L ? hi.y : lo.y, (k & 4L) != 0L ? hi.z : lo.z}));
+        }
+    }
+    looks.standing.append(AABB{Vec3{box.lo.x, 0.0f, box.lo.z}, Vec3{box.hi.x, 2.0f, box.hi.z}});
+    return;
+}
+
+// The parts of a model whose node is called `node`, placed by `at` from their node's origin.
+def placeNode(b: Batches&, models: Models&, name: int8*, node: int8*, at: const Mat4&, shadows: bool = true) -> Result<void>
+{
+    let m = attempt models.load(String(name));
+    let found = models.models[m].named(String(node));
+    if (found.len() == 0L)
+    {
+        eprint(f"flame: no part called '{node}' in {name}");
+        return Error("a model has no part of that name");
+    }
+    for (i in found)
+    {
+        let p = models.models[m].parts[i];
+        if (p.material < 0L) { continue; }
+        b.add(propRecipe(models, m, p.material), p.mesh, at * Mat4::translate(-p.origin), shadows);
+    }
+    return;
+}
+
+// ---- furniture
+
+// A plastic stool: a round seat on a flared drum, 0.42 high.
+def addStool(mesh: MeshData&, at: Vec3)
+{
+    addCylinder(mesh, at, at + up3() * 0.4f, 0.17f, 10L, 0.145f);
+    addCylinder(mesh, at + up3() * 0.4f, at + up3() * 0.42f, 0.16f, 10L);
+    addDisc(mesh, at + up3() * 0.42f, up3(), 0.16f, 10L);
+}
+
+// A table: a top `x` and `y` (half sides, level) round `c` lifted `height`, on a pedestal.
+def addTable(mesh: MeshData&, c: Vec3, x: Vec3, y: Vec3, height: float32)
+{
+    addCuboid(mesh, c + up3() * (height - 0.02f), x, up3() * 0.02f, length(y), 1.0f);
+    addCylinder(mesh, c, c + up3() * (height - 0.04f), 0.045f, 8L);
+    addCylinder(mesh, c, c + up3() * 0.03f, 0.26f, 10L);
+    addDisc(mesh, c + up3() * 0.03f, up3(), 0.26f, 10L);
+}
+
+// A round table, `radius` round and `height` high, on a pedestal.
+def addRoundTable(mesh: MeshData&, c: Vec3, radius: float32, height: float32)
+{
+    addCylinder(mesh, c + up3() * (height - 0.04f), c + up3() * height, radius, 16L);
+    addDisc(mesh, c + up3() * height, up3(), radius, 16L);
+    addDisc(mesh, c + up3() * (height - 0.04f), -up3(), radius, 16L);
+    addCylinder(mesh, c, c + up3() * (height - 0.04f), 0.04f, 8L);
+    addCylinder(mesh, c, c + up3() * 0.03f, 0.24f, 10L);
+    addDisc(mesh, c + up3() * 0.03f, up3(), 0.24f, 10L);
+}
+
+// A bottle (soju's: green glass) standing at `at`.
+def addBottle(mesh: MeshData&, at: Vec3)
+{
+    addCylinder(mesh, at, at + up3() * 0.15f, 0.033f, 8L);
+    addCylinder(mesh, at + up3() * 0.15f, at + up3() * 0.19f, 0.033f, 8L, 0.013f);
+    addCylinder(mesh, at + up3() * 0.19f, at + up3() * 0.225f, 0.013f, 6L);
+    addDisc(mesh, at + up3() * 0.225f, up3(), 0.013f, 6L);
+}
+
+// Stools round a table at `c`, `n` of them `r` out, from `turn`.
+def stoolsRound(looks: Looks&, c: Vec3, n: int64, r: float32, turn: float32, colors: const List<int64>&)
+{
+    for (i in Range(n))
+    {
+        let angle = turn + 2.0f * PI * i as float32 / n as float32;
+        let p = colors[i % colors.len()];
+        addStool(looks.parts[p].mesh, c + Vec3{cosf(angle) * r, 0.0f, sinf(angle) * r});
+    }
+}
+
+// The shelves of goods painted into `out`, in every color, in five rows.
+def paintShelves(out: Map&, seed: int64)
+{
+    let width = out.width;
+    for (shelf in Range(5L))
+    {
+        let y = 20L + shelf * 20L;
+        fillRect(out, 0L, y + 14L, width, 3L, srgb(200, 200, 205));
+        var x = 2L;
+        while (x < width - 6L)
+        {
+            let k = hash2(x, shelf, seed);
+            let c = Vec3{0.3f + 0.7f * hash2(x, shelf, seed + 1L), 0.3f + 0.7f * hash2(x, shelf, seed + 2L), 0.3f + 0.7f * k};
+            let bw = 3L + (k * 5.0f) as int64;
+            fillRect(out, x, y + 4L - (k * 4.0f) as int64, bw, 10L + (k * 4.0f) as int64, c);
+            x += bw + 1L;
+        }
+    }
+}
+
+// What's in a shop: tables and stools in a restaurant (a hood over each table where they grill at it), aisles of
+// shelves in a store, or a counter.
+def addFurniture(looks: Looks&, f: const Front&, a0: float32, a1: float32, d0: float32, deep: float32, shop: const Shop&,
+                 seed: int64)
+{
+    let w = a1 - a0;
+    let up = up3();
+    let steel = part(looks, "stainless", stainless());
+    if (shop.menu.len() > 0L)
+    {
+        let grills = shop.name.contains(String("구이")) || shop.name.contains(String("삼겹살")) || shop.name.contains(String("고기"));
+        let stools = [part(looks, "red plastic", plastic(srgb(196, 30, 26)))];
+        let n = maxf(floorf(w / 2.0f), 1.0f) as int64;
+        for (i in Range(n))
+        {
+            let a = a0 + w * (i as float32 + 0.5f) / n as float32;
+            let c = f.at(a, 0.0f, d0 - deep * 0.5f);
+            addTable(looks.parts[steel].mesh, c, f.across * 0.42f, f.out * 0.36f, 0.72f);
+            for (s in [-1.0f, 1.0f])
+            {
+                for (t in [-1.0f, 1.0f])
+                {
+                    addStool(looks.parts[stools[0]].mesh, c + f.across * (0.24f * s) + f.out * (0.62f * t));
+                }
+            }
+            if (grills)
+            {
+                let grill = part(looks, "grill", Surface{color: srgb(40, 38, 36), roughness: 0.35f, metallic: 1.0f});
+                addCylinder(looks.parts[grill].mesh, c + up * 0.72f, c + up * 0.76f, 0.17f, 12L);
+                addDisc(looks.parts[grill].mesh, c + up * 0.76f, up, 0.17f, 12L);
+                addCylinder(looks.parts[steel].mesh, c + up * 1.45f, c + up * 1.75f, 0.3f, 14L, 0.09f);
+                addCylinder(looks.parts[steel].mesh, c + up * 1.75f, c + up * 3.25f, 0.09f, 10L);
+            }
+        }
+    }
+    else if (shop.name.contains(String("편의점")) || shop.name.contains(String("약국")))
+    {
+        // aisles running back from the front, goods both sides
+        let shelf = part(looks, "shelving", paint(srgb(225, 226, 228), 0.5f));
+        var goods = filledMap(160L, 128L, toSrgb3(Vec3{0.75f, 0.75f, 0.76f}));
+        paintShelves(goods, seed);
+        let rect = looks.rooms.add(goods);
+        let n = maxf(floorf(w / 1.7f), 1.0f) as int64;
+        let along = deep - 1.6f;
+        let h = 1.45f;
+        for (i in Range(n))
+        {
+            let a = a0 + w * (i as float32 + 0.5f) / n as float32;
+            let c = f.at(a, h * 0.5f, d0 - 1.0f - along * 0.5f);
+            addCuboid(looks.parts[shelf].mesh, c, f.out * (along * 0.5f), up * (h * 0.5f), 0.24f, 1.0f);
+            let side = f.across * 0.245f;
+            addPanel(looks.insideMesh, c + side + f.out * (along * 0.5f) + up * (h * 0.5f), -f.out, -up, along, h, rect.0, rect.1);
+            addPanel(looks.insideMesh, c - side - f.out * (along * 0.5f) + up * (h * 0.5f), f.out, -up, along, h, rect.0, rect.1);
+        }
+        // the counter by the door
+        let counter = part(looks, "counter", paint(srgb(60, 64, 72), 0.4f));
+        addCuboid(looks.parts[counter].mesh, f.at(a0 + 0.9f, 0.5f, d0 - 0.75f), f.across * 0.5f, up * 0.5f, 0.3f, 1.0f);
+    }
+    else
+    {
+        let counter = part(looks, "counter", paint(srgb(60, 64, 72), 0.4f));
+        addCuboid(looks.parts[counter].mesh, f.at((a0 + a1) * 0.5f, 0.5f, d0 - deep + 1.1f), f.across * (w * 0.3f), up * 0.5f, 0.3f, 1.0f);
+        addCuboid(looks.parts[steel].mesh, f.at((a0 + a1) * 0.5f, 1.02f, d0 - deep + 1.1f), f.across * (w * 0.3f + 0.03f), up * 0.02f, 0.33f, 1.0f);
+    }
+}
+
+// ---- the tent
+
+// A tarp's image, `w` by `h` meters, glowing from the light inside it: its seams, folds and grime, and `words` (if
+// any) big across its upper part.
+def tarpImage(words: const String&, w: float32, h: float32, ground: Vec3, ink: Vec3, seed: int64) -> Map
+{
+    let perMeter = 72.0f;
+    let width = maxf(w * perMeter, 8.0f) as int64;
+    let height = maxf(h * perMeter, 8.0f) as int64;
+    var out = Map{width, height};
+    out.texels = List<uint8>::withCapacity(width * height * 4L);
+    let base = Vec3{fromSrgbF(ground.x), fromSrgbF(ground.y), fromSrgbF(ground.z)};
+    for (y in Range(height))
+    {
+        for (x in Range(width))
+        {
+            let u = x as float32 / perMeter;
+            let v = y as float32 / height as float32;
+            // brighter up toward the bulb, darker at the hem; folds hanging down; a seam every 0.9 m
+            var c = base * (0.75f + 0.35f * (1.0f - v)) * (0.88f + 0.12f * sinf(u * 9.0f + hash2(seed, 0L, 1L) * 6.0f));
+            if (u + 0.3f - floorf((u + 0.3f) / 0.9f) * 0.9f < 0.025f) { c = c * 0.7f; }
+            if (v > 0.9f) { c = c * 0.75f; }
+            out.texels.append(srgbByte(c.x));
+            out.texels.append(srgbByte(c.y));
+            out.texels.append(srgbByte(c.z));
+            out.texels.append(255 as uint8);
+        }
+    }
+    if (words.len() > 0L)
+    {
+        let m = 0.12f * height as float32;
+        paintInto(out, letter(words), m, m, width as float32 - 2.0f * m, height as float32 * 0.5f, ink, 0.13f);
+    }
+    return out;
+}
+
+// One face of the tarp: its image into the atlas, the quad through p0..p3 (seen from outside: top left, clockwise),
+// and, if `range` > 0, its light.
+def addTarp(looks: Looks&, words: int8*, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, seed: int64, range: float32) -> Vec3
+{
+    let w = length(p1 - p0);
+    let h = length(p3 - p0);
+    let image = tarpImage(String(words), w, h, srgb(226, 92, 22), srgb(22, 30, 96), seed);
+    let mean = meanColor(image);
+    let rect = looks.signs.add(image);
+    addQuad(looks.signMesh, p0, p1, p2, p3, rect.0, rect.1);
+    if (range > 0.0f)
+    {
+        let facing = normalize(cross(p1 - p0, p3 - p0));
+        faceLight(looks, (p0 + p1 + p2 + p3) * 0.25f, facing, p0 - p3, w, h, mean, signEmission() * 5.0f, range);
+    }
+    return mean;
+}
+
+// A pojangmacha: a street-food tent of orange tarp over a steel frame, against the west wall from z0 to z1 and
+// `deep` out into the lane, lit inside by bare bulbs so that the tarp glows; its door's flap rolled up, round
+// tables and stools and soju inside, crates and stools stacked outside.
+def addTent(b: Batches&, looks: Looks&, models: Models&, z0: float32, z1: float32, deep: float32) -> Result<void>
+{
+    let wall = -WIDTH * 0.5f;
+    let x1 = wall + deep;
+    let eave = 2.15f;
+    let ridge = 2.65f;
+    let up = up3();
+    let door0 = z1 - 1.6f;
+    let door1 = z1 - 0.5f;
+    let flap = 1.95f;
+    // the front: lettered left of the door, plain right of it and over it
+    addTarp(looks, "포장마차", at3(x1, eave, z0), at3(x1, eave, door0), at3(x1, 0.0f, door0), at3(x1, 0.0f, z0), 1L, 10.0f);
+    addTarp(looks, "", at3(x1, eave, door1), at3(x1, eave, z1), at3(x1, 0.0f, z1), at3(x1, 0.0f, door1), 2L, 0.0f);
+    addTarp(looks, "", at3(x1, eave, door0), at3(x1, eave, door1), at3(x1, flap, door1), at3(x1, flap, door0), 3L, 0.0f);
+    // the ends, up to the roof's slope, lettered with what's cooking
+    addTarp(looks, "우동", at3(wall, eave, z0), at3(x1, eave, z0), at3(x1, 0.0f, z0), at3(wall, 0.0f, z0), 4L, 7.0f);
+    addTarp(looks, "", at3(wall, ridge, z0), at3(x1, eave, z0), at3(x1, eave, z0), at3(wall, eave, z0), 5L, 0.0f);
+    addTarp(looks, "오뎅", at3(x1, eave, z1), at3(wall, eave, z1), at3(wall, 0.0f, z1), at3(x1, 0.0f, z1), 6L, 7.0f);
+    addTarp(looks, "", at3(wall, ridge, z1), at3(wall, eave, z1), at3(wall, eave, z1), at3(x1, eave, z1), 7L, 0.0f);
+    // the roof, out over the front a little
+    let over = 0.25f;
+    let drop = (ridge - eave) * over / deep;
+    addTarp(looks, "", at3(wall, ridge, z0 - 0.05f), at3(wall, ridge, z1 + 0.05f), at3(x1 + over, eave - drop, z1 + 0.05f),
+            at3(x1 + over, eave - drop, z0 - 0.05f), 8L, 0.0f);
+    // the flap, rolled up over the door
+    let roll = part(looks, "tarp rolled", glowing(srgb(190, 70, 18), 0.6f));
+    addCylinder(looks.parts[roll].mesh, at3(x1 + 0.07f, flap + 0.02f, door0), at3(x1 + 0.07f, flap + 0.02f, door1), 0.075f, 10L);
+    // the frame's posts at the corners and by the door
+    let frame = part(looks, "tent frame", paint(srgb(90, 94, 100), 0.4f));
+    for (z in [z0 + 0.03f, door0, door1, z1 - 0.03f])
+    {
+        addCylinder(looks.parts[frame].mesh, at3(x1 - 0.03f, 0.0f, z), at3(x1 - 0.03f, eave, z), 0.022f, 6L);
+    }
+    // inside: round tables, stools, soju; the bulbs
+    let red = part(looks, "red plastic", plastic(srgb(196, 30, 26)));
+    let blue = part(looks, "blue plastic", plastic(srgb(24, 70, 180)));
+    let tableTop = part(looks, "tent tables", plastic(srgb(214, 120, 40)));
+    let glass = part(looks, "soju glass", Surface{color: srgb(40, 130, 60), roughness: 0.08f});
+    let colors = [red, blue, red];
+    var k = 0L;
+    for (z in [z0 + 1.05f, (z0 + door0) * 0.5f + 0.55f, door0 + 0.55f])
+    {
+        let c = at3(wall + deep * 0.48f, 0.0f, z);
+        addRoundTable(looks.parts[tableTop].mesh, c, 0.38f, 0.66f);
+        stoolsRound(looks, c, 4L, 0.58f, 0.4f + k as float32, colors);
+        for (i in Range(2L + k))
+        {
+            let angle = 1.3f * i as float32 + k as float32;
+            addBottle(looks.parts[glass].mesh, c + Vec3{cosf(angle) * 0.18f, 0.66f, sinf(angle) * 0.18f});
+        }
+        k++;
+    }
+    let bulb = part(looks, "bulbs", glowing(srgb(255, 214, 150), 14.0f));
+    for (z in [z0 + 1.2f, door0 + 0.3f])
+    {
+        let at = at3(wall + deep * 0.45f, ridge - 0.25f, z);
+        attempt placeModel(b, models, "pull_chain_light_socket", placed(at, 0.0f), false);
+        addBall(looks.parts[bulb].mesh, at - up * 0.09f, 0.045f);
+        looks.lamps.append((at - up * 0.12f, PointLight{Vec3{1.0f, 0.72f, 0.42f}, 3.0f, 0.55f}));
+    }
+    // outside, by its south end: stools stacked, crates of empties
+    for (i in Range(5L)) { addStool(looks.parts[red].mesh, at3(x1 - 0.25f, 0.0f + 0.06f * i as float32, z0 - 0.45f)); }
+    for (i in Range(4L)) { addStool(looks.parts[blue].mesh, at3(x1 - 0.7f, 0.06f * i as float32, z0 - 0.4f)); }
+    looks.standing.append(AABB{Vec3{wall, 0.0f, z0}, Vec3{x1, 2.0f, z1}});
+    stand(looks, at3(x1 - 0.25f, 0.0f, z0 - 0.45f), 0.17f, 0.17f);
+    stand(looks, at3(x1 - 0.7f, 0.0f, z0 - 0.4f), 0.17f, 0.17f);
+    stand(looks, at3(wall + 0.3f, 0.0f, z0 - 0.4f), 0.3f, 0.25f);
+    attempt placeModel(b, models, "plastic_crate_02", placed(at3(wall + 0.3f, 0.0f, z0 - 0.4f), PI * 0.5f));
+    attempt placeModel(b, models, "plastic_crate_02", placed(at3(wall + 0.3f, 0.25f, z0 - 0.38f), PI * 0.5f + 0.06f));
+    attempt placeModel(b, models, "plastic_crate_03", placed(at3(wall + 0.32f, 0.5f, z0 - 0.4f), PI * 0.5f - 0.05f));
+    return;
+}
+
+// ---- poles, lamps and cables
+
+// A concrete pole at `base`, `height` tall, two crossarms reaching `toward` (level) over the lane, insulators along
+// them: gives where the cables are tied, the upper arm's first.
+def addPole(looks: Looks&, base: Vec3, height: float32, toward: Vec3) -> List<Vec3>
+{
+    let up = up3();
+    let concrete = part(looks, "pole", Surface{pattern: Pattern::Stucco, color: srgb(152, 150, 144), roughness: 0.85f}, 128L, true);
+    let metal = part(looks, "galvanized", Surface{pattern: Pattern::Brushed, color: srgb(128, 132, 136), roughness: 0.5f, metallic: 1.0f});
+    let porcelain = part(looks, "insulators", Surface{color: srgb(214, 216, 220), roughness: 0.2f});
+    let top = base + up * height;
+    addCylinder(looks.parts[concrete].mesh, base, top, 0.19f, 12L, 0.12f);
+    addDisc(looks.parts[concrete].mesh, top, up, 0.12f, 12L);
+    var ties: List<Vec3>;
+    for (y in [height - 0.35f, height - 1.15f])
+    {
+        let from = base + up * y - toward * 0.2f;
+        let to = base + up * y + toward * 1.3f;
+        addCuboid(looks.parts[metal].mesh, (from + to) * 0.5f, toward * 0.75f, up * 0.04f, 0.04f, 1.0f);
+        for (i in Range(3L))
+        {
+            let at = base + up * (y + 0.04f) + toward * (0.35f + 0.42f * i as float32);
+            addCylinder(looks.parts[porcelain].mesh, at, at + up * 0.12f, 0.035f, 6L, 0.025f);
+            addDisc(looks.parts[porcelain].mesh, at + up * 0.12f, up, 0.025f, 6L);
+            ties.append(at + up * 0.1f);
+        }
+    }
+    return ties;
+}
+
+// A street lamp on a pole: an arm from `base` at `y` reaching `toward` and up a little, an LED head at its end
+// shining down onto the lane, `color`.
+def addPoleLamp(looks: Looks&, base: Vec3, y: float32, toward: Vec3, color: Vec3)
+{
+    let up = up3();
+    let metal = part(looks, "galvanized", Surface{pattern: Pattern::Brushed, color: srgb(128, 132, 136), roughness: 0.5f, metallic: 1.0f});
+    let from = base + up * y + toward * 0.15f;
+    let to = from + toward * 1.3f + up * 0.3f;
+    addCylinder(looks.parts[metal].mesh, from, to, 0.03f, 6L);
+    let head = to + toward * 0.25f;
+    addCuboid(looks.parts[metal].mesh, head, toward * 0.32f, up * 0.045f, 0.13f, 1.0f);
+    let led = part(looks, f"led {color.x} {color.y} {color.z}", glowing(toSrgb3(color), 7.0f));
+    let side = cross(toward, up);
+    addPanel(looks.parts[led].mesh, head - toward * 0.27f - side * 0.1f - up * 0.047f, toward, side, 0.54f, 0.2f,
+             Vec2{0.0f, 0.0f}, Vec2{1.0f, 1.0f});
+    looks.spots.append((aim(head - up * 0.08f, head - up * 7.0f - toward * 0.6f), SpotLight{color, 36.0f, 1.5f, 0.42f, 0.55f}));
+}
+
+// ---- on the walls
+
+// A yellow gas pipe up a building's front at `a`, from near the ground to its top floor, a branch into each floor
+// and a meter by the ground.
+def addGasPipe(looks: Looks&, bd: const Building&, a: float32)
+{
+    let f = bd.front;
+    let yellow = part(looks, "gas pipe", paint(srgb(226, 178, 24), 0.4f));
+    let grey = part(looks, "meter", paint(srgb(170, 172, 168), 0.5f));
+    let top = GROUND_FLOOR + (bd.floors - 1L) as float32 * STOREY + 0.5f;
+    addCylinder(looks.parts[yellow].mesh, f.at(a, 0.5f, 0.07f), f.at(a, top, 0.07f), 0.024f, 6L);
+    addCuboid(looks.parts[grey].mesh, f.at(a, 1.25f, 0.1f), f.across * 0.13f, up3() * 0.16f, 0.08f, 1.0f);
+    for (floor in Range(bd.floors))
+    {
+        let y = GROUND_FLOOR + floor as float32 * STOREY + 0.5f;
+        let toward = a < f.width * 0.5f ? 1.0f : -1.0f;
+        addCylinder(looks.parts[yellow].mesh, f.at(a, y, 0.07f), f.at(a + toward * 0.45f, y, 0.07f), 0.02f, 6L);
+        addCylinder(looks.parts[yellow].mesh, f.at(a + toward * 0.45f, y, 0.07f), f.at(a + toward * 0.45f, y, 0.0f), 0.02f, 6L);
+    }
+}
+
+// Air conditioners on brackets between a building's upper windows, on about a third of the piers between them.
+def addAircons(b: Batches&, models: Models&, bd: const Building&, seed: int64) -> Result<void>
+{
+    let f = bd.front;
+    for (floor in Range(bd.floors))
+    {
+        let n = bd.windows[floor].len();
+        let bay = f.width / maxf(n as float32, 1.0f);
+        for (i in Range(1L, n))
+        {
+            if (hash2(seed, floor, i) > 0.38f) { continue; }
+            let sill = GROUND_FLOOR + floor as float32 * STOREY + 0.9f;
+            let at = onFront(f, bay * i as float32, sill + 0.34f, 0.24f);
+            if (hash2(seed, floor, i + 9L) > 0.5f) { attempt placeNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit_rusted", at); }
+            else { attempt placeNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit", at); }
+        }
+    }
+    return;
+}
+
+// A drinks machine against front `f` at `a`: a painted box, its front a lit display of cans over a dark panel; and
+// its light.
+def addVending(looks: Looks&, f: const Front&, a: float32, body: int64, seed: int64)
+{
+    let up = up3();
+    let w = 0.92f;
+    let h = 1.83f;
+    let depth = 0.7f;
+    addCuboid(looks.parts[body].mesh, f.at(a, h * 0.5f, depth * 0.5f + 0.03f), f.across * (w * 0.5f), up * (h * 0.5f), depth * 0.5f, 1.0f);
+    stand(looks, f.at(a, 0.0f, depth * 0.5f + 0.03f), absf(f.across.x) * w * 0.5f + absf(f.out.x) * depth * 0.5f,
+          absf(f.across.z) * w * 0.5f + absf(f.out.z) * depth * 0.5f);
+    // the display: rows of cans, every color, behind glass, lit; under it, the slot
+    let width = 96L;
+    let height = 160L;
+    var face = filledMap(width, height, srgb(236, 240, 245));
+    for (row in Range(5L))
+    {
+        let y = 8L + row * 22L;
+        fillRect(face, 0L, y + 17L, width, 3L, srgb(150, 155, 165));
+        for (col in Range(7L))
+        {
+            let k = hash2(col, row, seed);
+            let c = Vec3{0.25f + 0.75f * hash2(col, row, seed + 1L), 0.25f + 0.75f * hash2(col, row, seed + 2L), 0.25f + 0.75f * k};
+            fillRect(face, 5L + col * 13L, y, 9L, 16L, c);
+            fillRect(face, 6L + col * 13L, y + 1L, 3L, 14L, c * 1.2f);
+        }
+    }
+    fillRect(face, 0L, 120L, width, 40L, srgb(40, 42, 48));
+    fillRect(face, 30L, 136L, 36L, 12L, srgb(12, 12, 14));
+    let mean = meanColor(face);
+    let rect = looks.signs.add(face);
+    addPanel(looks.signMesh, f.at(a - w * 0.5f + 0.06f, h - 0.1f, depth + 0.032f), f.across, -up, w - 0.12f, h - 0.4f, rect.0, rect.1);
+    faceLight(looks, f.at(a, (h - 0.1f + 0.3f) * 0.5f, depth + 0.04f), f.out, up, w - 0.12f, h - 0.4f, mean, signEmission() * 5.0f * 0.8f, 6.0f);
+}
+
+// A red paper lantern hanging at `at`, glowing.
+def addLantern(looks: Looks&, at: Vec3)
+{
+    let up = up3();
+    let paper = part(looks, "lantern", glowing(srgb(235, 40, 30), 2.2f));
+    let black = part(looks, "lantern caps", paint(srgb(20, 18, 18), 0.5f));
+    addCylinder(looks.parts[paper].mesh, at - up * 0.22f, at - up * 0.12f, 0.12f, 12L, 0.17f);
+    addCylinder(looks.parts[paper].mesh, at - up * 0.12f, at + up * 0.12f, 0.17f, 12L);
+    addCylinder(looks.parts[paper].mesh, at + up * 0.12f, at + up * 0.22f, 0.17f, 12L, 0.12f);
+    addCylinder(looks.parts[black].mesh, at - up * 0.25f, at - up * 0.22f, 0.12f, 12L);
+    addDisc(looks.parts[black].mesh, at - up * 0.25f, -up, 0.12f, 12L);
+    addCylinder(looks.parts[black].mesh, at + up * 0.22f, at + up * 0.25f, 0.12f, 12L);
+    addCylinder(looks.parts[black].mesh, at + up * 0.25f, at + up * 0.55f, 0.006f, 4L);
+    looks.lamps.append((at, PointLight{Vec3{1.0f, 0.25f, 0.12f}, 0.8f, 0.5f}));
+}
+
+// ---- the ground: gutters, the main street's pavements and curbs, paint on the road
+
+// Words painted flat on the ground, each stroke a strip `weight` (of a letter's width) wide, the letters `sx` wide
+// and `sz` long (stretched, as road markings are, to be read from a car): centered at `at`'s origin, reading up its z.
+def addPaintedWords(mesh: MeshData&, words: int8*, sx: float32, sz: float32, weight: float32, at: const Mat4&)
+{
+    let l = letter(String(words));
+    var strips: MeshData;
+    let half = weight * sx * 0.5f;
+    for (s in l.lines)
+    {
+        for (k in Range(s.len() - 1L))
+        {
+            let a = Vec3{(s[k].x - l.width * 0.5f) * sx, 0.0f, (l.height * 0.5f - s[k].y) * sz};
+            let b = Vec3{(s[k + 1L].x - l.width * 0.5f) * sx, 0.0f, (l.height * 0.5f - s[k + 1L].y) * sz};
+            let along = b - a;
+            if (length(along) < 1e-5f) { continue; }
+            let d = normalize(along);
+            let v = cross(up3(), d);
+            addPanel(strips, a - d * half - v * half, d, v, length(along) + 2.0f * half, 2.0f * half, Vec2{0.0f, 0.0f}, Vec2{1.0f, 1.0f});
+        }
+    }
+    appendMesh(mesh, strips, at);
+}
+
+// A strip of paint on the road from `a` to `b` (level), `width` wide.
+def addStripe(mesh: MeshData&, a: Vec3, b: Vec3, width: float32)
+{
+    let d = normalize(b - a);
+    let v = cross(up3(), d);
+    addPanel(mesh, a - v * (width * 0.5f) + up3() * 0.006f, d, v, length(b - a), width, Vec2{0.0f, 0.0f}, Vec2{1.0f, 1.0f});
+}
+
+def addStreet(b: Batches&, looks: Looks&)
+{
+    let half = WIDTH * 0.5f;
+    let curb = 0.15f;
+    // concrete gutters along the lane's walls
+    var gutter: MeshData;
+    for (x in [-half, half - 0.4f])
+    {
+        addFace(gutter, Vec3{x, 0.012f, LENGTH}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 0.4f, LENGTH + 6.0f, 2.0f);
+    }
+    b.add(Recipe{key: String("gutter"), set: String("concrete_pavement_02"), wet: 0.6f}, gutter, Mat4::identity(), false);
+    // the main street's pavements, of grey blocks, and their granite curbs
+    var pavement: MeshData;
+    var curbs: MeshData;
+    let near = LENGTH + 3.0f;
+    let far = LENGTH + STREET - 3.0f;
+    addSlab(pavement, Vec3{-40.0f, 0.0f, LENGTH}, Vec3{-half, curb, near - 0.15f}, 1.0f);
+    addSlab(pavement, Vec3{half, 0.0f, LENGTH}, Vec3{40.0f, curb, near - 0.15f}, 1.0f);
+    addSlab(pavement, Vec3{-40.0f, 0.0f, far + 0.15f}, Vec3{40.0f, curb, LENGTH + STREET}, 1.0f);
+    addSlab(curbs, Vec3{-40.0f, 0.0f, near - 0.15f}, Vec3{-half - 0.15f, curb + 0.01f, near}, 1.0f);
+    addSlab(curbs, Vec3{half + 0.15f, 0.0f, near - 0.15f}, Vec3{40.0f, curb + 0.01f, near}, 1.0f);
+    addSlab(curbs, Vec3{-half - 0.15f, 0.0f, LENGTH}, Vec3{-half, curb + 0.01f, near}, 1.0f);
+    addSlab(curbs, Vec3{half, 0.0f, LENGTH}, Vec3{half + 0.15f, curb + 0.01f, near}, 1.0f);
+    addSlab(curbs, Vec3{-40.0f, 0.0f, far}, Vec3{40.0f, curb + 0.01f, far + 0.15f}, 1.0f);
+    var blocks = makeSurface(Surface{pattern: Pattern::Bricks, color: srgb(118, 116, 112), accent: srgb(70, 68, 66), roughness: 0.75f,
+                                     repeat: 6L, parallax: 0.01f}, 256L);
+    soak(blocks, 0.5f);
+    b.add(madeRecipe(String("pavement"), blocks), pavement, Mat4::identity(), false);
+    b.add(Recipe{key: String("curbs"), set: String("concrete_wall_008"), size: String("1k"), wet: 0.4f}, curbs, Mat4::identity(), false);
+    // the road's paint: a crossing east of the lane's mouth, the double yellow line down the middle, lanes dashed
+    let white = part(looks, "road paint", paint(srgb(225, 226, 222), 0.3f));
+    let yellow = part(looks, "yellow paint", paint(srgb(232, 170, 20), 0.3f));
+    let cross0 = 6.0f;
+    let cross1 = 10.0f;
+    var z = near + 0.5f;
+    while (z < far - 0.4f)
+    {
+        addStripe(looks.parts[white].mesh, Vec3{cross0, 0.0f, z}, Vec3{cross1, 0.0f, z}, 0.45f);
+        z += 0.9f;
+    }
+    let middle = (near + far) * 0.5f;
+    for (dz in [-0.12f, 0.12f])
+    {
+        addStripe(looks.parts[yellow].mesh, Vec3{-40.0f, 0.0f, middle + dz}, Vec3{cross0 - 2.5f, 0.0f, middle + dz}, 0.12f);
+        addStripe(looks.parts[yellow].mesh, Vec3{cross1 + 2.5f, 0.0f, middle + dz}, Vec3{40.0f, 0.0f, middle + dz}, 0.12f);
+    }
+    for (lane in [near + 2.6f, far - 2.6f])
+    {
+        var x = -40.0f;
+        while (x < 40.0f)
+        {
+            if (x + 3.0f < cross0 - 2.5f || x > cross1 + 2.5f) { addStripe(looks.parts[white].mesh, Vec3{x, 0.0f, lane}, Vec3{x + 3.0f, 0.0f, lane}, 0.12f); }
+            x += 8.0f;
+        }
+    }
+    // stop lines before the crossing, and "slowly" in the lane's mouth for whoever turns in
+    addStripe(looks.parts[white].mesh, Vec3{cross0 - 2.0f, 0.0f, near + 0.3f}, Vec3{cross0 - 2.0f, 0.0f, middle - 0.3f}, 0.35f);
+    addStripe(looks.parts[white].mesh, Vec3{cross1 + 2.0f, 0.0f, middle + 0.3f}, Vec3{cross1 + 2.0f, 0.0f, far - 0.3f}, 0.35f);
+    addPaintedWords(looks.parts[white].mesh, "천천히", 1.15f, 2.4f, 0.11f, placed(Vec3{0.0f, 0.006f, LENGTH - 5.5f}, PI));
+}
+
+// ---- the props
+
+// Where world `z` is along the east side's front (eastFront(0, LENGTH)).
+def eastA(z: float32) -> float32 { return LENGTH - z; }
+
+def addProps(b: Batches&, looks: Looks&, models: Models&, buildings: const List<Building>&) -> Result<void>
+{
+    let west = westFront(0.0f, LENGTH);            // along it: z
+    let east = eastFront(0.0f, LENGTH);            // along it: LENGTH - z
+    let half = WIDTH * 0.5f;
+    let up = up3();
+    let red = part(looks, "red plastic", plastic(srgb(196, 30, 26)));
+    let blue = part(looks, "blue plastic", plastic(srgb(24, 70, 180)));
+    let green = part(looks, "green plastic", plastic(srgb(40, 120, 70)));
+    let glass = part(looks, "soju glass", Surface{color: srgb(40, 130, 60), roughness: 0.08f});
+    let grill = part(looks, "grill", Surface{color: srgb(40, 38, 36), roughness: 0.35f, metallic: 1.0f});
+
+    // ---- the west side
+    // beer crates by the chicken place, a table out front with soju on it
+    for (i in Range(3L)) { attempt placeModel(b, models, "plastic_crate_02", onFront(west, -3.4f, 0.25f * i as float32, 0.24f, 0.04f * i as float32)); }
+    for (i in Range(2L)) { attempt placeModel(b, models, "plastic_crate_01", onFront(west, -2.75f, 0.26f * i as float32, 0.24f, PI * 0.5f)); }
+    stand(looks, west.at(-3.1f, 0.0f, 0.24f), 0.3f, 0.7f);
+    let outside = Vec3{-1.75f, 0.0f, 6.2f};
+    stand(looks, outside, 0.45f, 0.95f);
+    addTable(looks.parts[green].mesh, outside, Vec3{0.38f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 0.38f}, 0.72f);
+    attempt placeModel(b, models, "plastic_monobloc_chair_01", placed(outside - Vec3{0.0f, 0.0f, 0.62f}, PI + 0.2f));
+    attempt placeModel(b, models, "plastic_monobloc_chair_01", placed(outside + Vec3{0.05f, 0.0f, 0.64f}, -0.15f));
+    for (dx, dz in [(0.1f, 0.05f), (-0.12f, 0.1f), (0.02f, -0.14f)]) { addBottle(looks.parts[glass].mesh, outside + Vec3{dx, 0.72f, dz}); }
+    // the laundry's gas pipe and a utility box
+    addGasPipe(looks, buildings[1], 5.55f);
+    attempt placeStanding(b, looks, models, "utility_box_01", onFront(west, 8.6f, 0.0f, 0.24f));
+    // a wet floor sign out of the snack bar's door
+    attempt placeStanding(b, looks, models, "WetFloorSign_01", onFront(west, 15.2f, 0.0f, 0.55f, 0.6f));
+    // the tent, in front of the shuttered shop
+    attempt addTent(b, looks, models, 22.5f, 27.5f, 2.0f);
+    // the izakaya's lanterns and plants
+    addLantern(looks, west.at(29.3f, 2.42f, 0.2f));
+    addLantern(looks, west.at(33.7f, 2.42f, 0.2f));
+    attempt placeStanding(b, looks, models, "potted_plant_02", onFront(west, 28.62f, 0.0f, 0.3f, 0.5f));
+    attempt placeStanding(b, looks, models, "potted_plant_02", onFront(west, 34.38f, 0.0f, 0.3f, 2.0f));
+    addGasPipe(looks, buildings[4], 0.25f);
+    // the pharmacy's wall: a payphone, an extinguisher
+    attempt placeModel(b, models, "korean_public_payphone_01", onFront(west, 41.2f, 0.95f, 0.12f));
+    stand(looks, west.at(41.2f, 0.0f, 0.2f), 0.2f, 0.3f);
+    attempt placeStanding(b, looks, models, "korean_fire_extinguisher_01", onFront(west, 42.4f, 0.0f, 0.26f, 0.3f));
+
+    // ---- the east side
+    attempt placeNode(b, models, "metal_trash_can", "metal_trash_can", onFront(east, eastA(4.6f), 0.0f, 0.34f, 0.3f));
+    attempt placeNode(b, models, "metal_trash_can", "metal_trash_can_lid", onFront(east, eastA(4.6f), 0.91f, 0.34f, 0.3f) * Mat4::rotate(Quat::axisAngle(Vec3{0.0f, 0.0f, 1.0f}, -1.3f)));
+    attempt placeNode(b, models, "metal_trash_can", "metal_trash_can_rust", onFront(east, eastA(5.35f), 0.0f, 0.32f, 1.2f));
+    stand(looks, east.at(eastA(4.6f), 0.0f, 0.34f), 0.3f, 0.3f);
+    stand(looks, east.at(eastA(5.35f), 0.0f, 0.32f), 0.3f, 0.3f);
+    // drum tables outside the tripe grill, a grill on each, stools round
+    for (z in [8.3f, 10.9f])
+    {
+        let c = Vec3{half - 0.95f, 0.0f, z};
+        attempt placeModel(b, models, "Barrel_02", placed(c, z));
+        addCylinder(looks.parts[grill].mesh, c + up * 0.88f, c + up * 0.92f, 0.2f, 12L);
+        addDisc(looks.parts[grill].mesh, c + up * 0.92f, up, 0.2f, 12L);
+        stoolsRound(looks, c, 4L, 0.56f, 0.5f + z, [red, red, blue]);
+        stand(looks, c, 0.75f, 0.75f);
+        addBottle(looks.parts[glass].mesh, c + Vec3{0.17f, 0.88f, 0.12f});
+    }
+    // the night's rubbish, put out by the pole
+    attempt placeStanding(b, looks, models, "trashbag", placed(Vec3{1.85f, 0.0f, 12.2f}, 0.4f));
+    attempt placeStanding(b, looks, models, "trashbag", placed(Vec3{1.55f, 0.0f, 12.85f}, 2.1f) * Mat4::scale(Vec3{0.9f, 0.8f, 0.9f}));
+    attempt placeStanding(b, looks, models, "trashbag", placed(Vec3{2.0f, 0.0f, 13.75f}, -0.7f));
+    attempt placeStanding(b, looks, models, "cardboard_box_01", placed(Vec3{2.05f, 0.0f, 14.45f}, 0.2f));
+    attempt placeModel(b, models, "cardboard_box_01", placed(Vec3{2.0f, 0.34f, 14.4f}, -0.25f) * Mat4::scale(Vec3{0.85f, 0.85f, 0.85f}));
+    // the cafe's plant
+    attempt placeStanding(b, looks, models, "potted_plant_01", onFront(east, eastA(18.45f), 0.0f, 0.32f, 0.4f));
+    // crates and an extinguisher at the pork grill
+    attempt placeStanding(b, looks, models, "plastic_crate_03", onFront(east, eastA(26.45f), 0.0f, 0.2f));
+    attempt placeModel(b, models, "plastic_crate_03", onFront(east, eastA(26.45f), 0.27f, 0.2f, 0.05f));
+    attempt placeStanding(b, looks, models, "korean_fire_extinguisher_01", onFront(east, eastA(19.55f), 0.0f, 0.26f, -0.4f));
+    addGasPipe(looks, buildings[9], 0.3f);
+    attempt placeNode(b, models, "metal_trash_can", "metal_trash_can_rust", onFront(east, eastA(28.1f), 0.0f, 0.34f, 2.0f));
+    attempt placeNode(b, models, "metal_trash_can", "metal_trash_can_rust_lid", onFront(east, eastA(28.1f), 0.91f, 0.34f, 2.0f));
+    stand(looks, east.at(eastA(28.1f), 0.0f, 0.34f), 0.3f, 0.3f);
+    // the convenience store: a table out front, a wet floor sign, drinks machines on its wall round the corner
+    let table = Vec3{1.45f, 0.0f, 36.9f};
+    addTable(looks.parts[green].mesh, table, Vec3{0.4f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 0.4f}, 0.72f);
+    stand(looks, table, 0.45f, 0.98f);
+    attempt placeModel(b, models, "plastic_monobloc_chair_01", placed(table - Vec3{0.0f, 0.0f, 0.66f}, PI - 0.1f));
+    attempt placeModel(b, models, "plastic_monobloc_chair_01", placed(table + Vec3{-0.1f, 0.0f, 0.66f}, 0.3f));
+    addBottle(looks.parts[glass].mesh, table + Vec3{0.1f, 0.72f, -0.1f});
+    attempt placeStanding(b, looks, models, "WetFloorSign_01", placed(Vec3{1.85f, 0.0f, 38.7f}, PI * 0.5f - 0.4f));
+    addVending(looks, east, eastA(40.55f), part(looks, "machine red", paint(srgb(196, 28, 30), 0.35f)), 1L);
+    addVending(looks, east, eastA(41.55f), part(looks, "machine white", paint(srgb(230, 232, 236), 0.35f)), 2L);
+    attempt placeModel(b, models, "potted_plant_04", placed(table + Vec3{-0.15f, 0.72f, 0.14f}, 0.5f));
+    attempt placeModel(b, models, "power_box_01", onFront(east, eastA(4.95f), 1.55f, 0.05f));
+    // caged lamps over the doors (their light: addGroundFloor's)
+    for (bd in buildings)
+    {
+        if (bd.shop.kind != Kind::Door) { continue; }
+        let mid = bd.front.width * 0.5f;
+        attempt placeNode(b, models, "industrial_caged_sconce", "industrial_caged_sconce_a", onFront(bd.front, mid, 2.42f, -0.3f));
+    }
+
+    // ---- poles, their lamps, and the cables
+    let poles = [(Vec3{-half + 0.35f, 0.0f, 1.5f}, 9.6f), (Vec3{half - 0.35f, 0.0f, 13.0f}, 10.0f), (Vec3{-half + 0.35f, 0.0f, 21.1f}, 9.8f),
+                 (Vec3{half - 0.35f, 0.0f, 34.0f}, 10.2f)];
+    var ties: List<List<Vec3>>;
+    for (base, height in poles)
+    {
+        ties.append(addPole(looks, base, height, Vec3{base.x < 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f}));
+        stand(looks, base, 0.2f, 0.2f);
+    }
+    let led = Vec3{0.85f, 0.92f, 1.0f};
+    addPoleLamp(looks, poles[1].0, 6.6f, Vec3{-1.0f, 0.0f, 0.0f}, led);
+    addPoleLamp(looks, poles[2].0, 6.4f, Vec3{1.0f, 0.0f, 0.0f}, sodium());
+    addPoleLamp(looks, poles[3].0, 6.6f, Vec3{-1.0f, 0.0f, 0.0f}, led);
+    // the main street's lamp posts, on its pavements
+    for (base, toward in [(Vec3{-9.5f, 0.15f, LENGTH + 2.7f}, Vec3{0.0f, 0.0f, 1.0f}), (Vec3{13.0f, 0.15f, LENGTH + STREET - 2.7f}, Vec3{0.0f, 0.0f, -1.0f}),
+                          (Vec3{26.0f, 0.15f, LENGTH + 2.7f}, Vec3{0.0f, 0.0f, 1.0f})])
+    {
+        let post = part(looks, "lamp posts", Surface{color: srgb(70, 74, 80), roughness: 0.4f, metallic: 0.8f});
+        addCylinder(looks.parts[post].mesh, base, base + up * 8.0f, 0.1f, 10L, 0.065f);
+        stand(looks, base, 0.12f, 0.12f);
+        addPoleLamp(looks, base, 7.7f, toward, led);
+    }
+    attempt placeModel(b, models, "security_camera_02", placed(poles[3].0 + Vec3{-0.17f, 3.4f, 0.0f}, PI * 0.5f));
+    let cable = part(looks, "cables", paint(srgb(16, 16, 18), 0.45f));
+    var wires: MeshData;
+    // pole to pole, zigzagging over the lane
+    for (i in Range(ties.len() - 1L))
+    {
+        for (j in Range(6L)) { addCable(wires, ties[i][j], ties[i + 1L][j], 0.3f + 0.07f * j as float32 + 0.05f * i as float32); }
+    }
+    // from the last pole to the corners, and on along the main street's fronts both ways, and over it
+    for (j in Range(6L))
+    {
+        let side = j % 2L == 0L ? -1.0f : 1.0f;
+        let corner = Vec3{side * (half + 0.05f), 9.4f - 0.15f * j as float32, LENGTH - 0.4f};
+        addCable(wires, ties[3][j], corner, 0.3f + 0.05f * j as float32);
+        var x = corner.x;
+        let run = Vec3{x, corner.y, LENGTH + 0.15f};
+        addCable(wires, corner, run, 0.05f);
+        while (absf(x) < 14.0f)
+        {
+            let next = side * minf(absf(x) + 3.8f, 14.3f);
+            addCable(wires, Vec3{x, corner.y, LENGTH + 0.15f}, Vec3{next, corner.y, LENGTH + 0.15f}, 0.1f, 0.016f);
+            x = next;
+        }
+    }
+    for (x0, x1 in [(-12.0f, -9.0f), (-6.0f, -6.5f), (9.0f, 12.5f), (13.5f, 16.0f)])
+    {
+        addCable(wires, Vec3{x0, 9.3f, LENGTH + 0.15f}, Vec3{x1, 9.8f, LENGTH + STREET - 0.15f}, 0.8f, 0.016f);
+        addCable(wires, Vec3{x0 + 0.2f, 9.0f, LENGTH + 0.15f}, Vec3{x1 + 0.3f, 9.6f, LENGTH + STREET - 0.15f}, 0.9f, 0.014f);
+    }
+    // drops from the poles to the buildings
+    for (i, to in [(1L, Vec3{-half, 7.3f, 10.5f}), (1L, Vec3{-half, 7.25f, 15.8f}), (1L, Vec3{half, 7.15f, 9.0f}),
+                   (1L, Vec3{half, 7.1f, 17.2f}), (2L, Vec3{-half, 7.3f, 18.0f}), (2L, Vec3{half, 7.2f, 24.5f}),
+                   (2L, Vec3{half, 7.15f, 20.0f}), (3L, Vec3{-half, 7.3f, 30.5f}), (3L, Vec3{-half, 7.3f, 37.5f}),
+                   (3L, Vec3{half, 7.2f, 39.0f}), (0L, Vec3{half, 7.15f, 4.0f}), (0L, Vec3{-half, 7.3f, 6.5f})])
+    {
+        addCable(wires, ties[i][4], to, 0.35f);
+        addCable(wires, ties[i][5], to + Vec3{0.0f, -0.12f, 0.3f}, 0.3f);
+    }
+    // bundles along the walls, on hooks every few meters, and across the lane from wall to wall
+    for (x, y in [(-half + 0.12f, 7.3f), (half - 0.12f, 7.15f)])
+    {
+        for (k in Range(2L))
+        {
+            var z = -6.0f;
+            while (z < LENGTH - 0.5f)
+            {
+                let next = minf(z + 3.5f, LENGTH - 0.3f);
+                addCable(wires, Vec3{x, y - 0.13f * k as float32, z}, Vec3{x, y - 0.13f * k as float32, next}, 0.08f + 0.04f * k as float32, 0.018f);
+                z = next;
+            }
+        }
+    }
+    for (a, b2, sag in [(Vec3{-half, 8.6f, 4.5f}, Vec3{half, 8.2f, 6.2f}, 0.35f), (Vec3{-half, 9.8f, 29.0f}, Vec3{half, 10.4f, 31.0f}, 0.4f),
+                        (Vec3{-half, 6.9f, 38.5f}, Vec3{half, 7.3f, 37.0f}, 0.3f), (Vec3{-half, 10.6f, 12.0f}, Vec3{half, 9.9f, 11.0f}, 0.45f)])
+    {
+        addCable(wires, a, b2, sag, 0.02f);
+        addCable(wires, a + Vec3{0.0f, -0.1f, 0.15f}, b2 + Vec3{0.0f, -0.1f, 0.12f}, sag + 0.05f, 0.014f);
+    }
+    appendMesh(looks.parts[cable].mesh, wires, Mat4::identity());
+
+    // ---- the rest
+    for (i in Range(buildings.len())) { attempt addAircons(b, models, buildings[i], i); }
+    attempt placeModel(b, models, "water_manhole_cover", placed(Vec3{0.4f, 0.0f, 16.5f}, 0.3f));
+    attempt placeModel(b, models, "water_manhole_cover", placed(Vec3{-0.6f, 0.0f, 30.5f}, 1.1f));
+    return;
+}
+
+// ---- passers-by
+
+// The ways round that the passers-by walk, as corners (Route::loop rounds them). Up the lane's east side (in round
+// the drum tables, out past the tent and whoever is in its door), along the near pavement to the crossing, over it, back along the far pavement,
+// over the road again, and down the lane's west side (out round the tent's front); and the main street's pavements,
+// west along the near one and east along the far one. The pavements are a curb up from the road and the lane.
+def passerRoutes() -> List<List<Vec3>>
+{
+    let k = 0.15f;
+    return [
+        [Vec3{0.45f, 0.0f, -3.0f}, Vec3{0.45f, 0.0f, 6.4f}, Vec3{0.3f, 0.0f, 7.2f}, Vec3{0.3f, 0.0f, 11.9f},
+         Vec3{0.5f, 0.0f, 12.6f}, Vec3{0.5f, 0.0f, 20.0f}, Vec3{1.17f, 0.0f, 21.6f}, Vec3{1.17f, 0.0f, 28.6f},
+         Vec3{0.5f, 0.0f, 30.0f}, Vec3{0.5f, 0.0f, 45.0f}, Vec3{2.35f, 0.0f, 45.0f}, Vec3{2.85f, k, 45.0f},
+         Vec3{8.0f, k, 45.0f}, Vec3{8.0f, k, 46.6f}, Vec3{8.0f, 0.0f, 47.15f}, Vec3{8.0f, 0.0f, 54.85f},
+         Vec3{8.0f, k, 55.4f}, Vec3{8.0f, k, 56.0f}, Vec3{-15.0f, k, 56.0f}, Vec3{-15.0f, k, 55.4f},
+         Vec3{-15.0f, 0.0f, 54.85f}, Vec3{-15.0f, 0.0f, 47.15f}, Vec3{-15.0f, k, 46.6f}, Vec3{-15.0f, k, 45.0f},
+         Vec3{-2.85f, k, 45.0f}, Vec3{-2.35f, 0.0f, 45.0f}, Vec3{-0.9f, 0.0f, 45.0f}, Vec3{-0.9f, 0.0f, 30.2f},
+         Vec3{0.32f, 0.0f, 28.8f}, Vec3{0.32f, 0.0f, 21.3f}, Vec3{-0.9f, 0.0f, 19.8f}, Vec3{-0.9f, 0.0f, -3.0f}],
+        [Vec3{27.0f, k, 46.0f}, Vec3{2.85f, k, 46.0f}, Vec3{2.35f, 0.0f, 46.0f}, Vec3{-2.35f, 0.0f, 46.0f},
+         Vec3{-2.85f, k, 46.0f}, Vec3{-27.0f, k, 46.0f}, Vec3{-27.0f, k, 46.6f}, Vec3{-27.0f, 0.0f, 47.15f},
+         Vec3{-27.0f, 0.0f, 54.85f}, Vec3{-27.0f, k, 55.4f}, Vec3{-27.0f, k, 57.0f}, Vec3{27.0f, k, 57.0f},
+         Vec3{27.0f, k, 55.4f}, Vec3{27.0f, 0.0f, 54.85f}, Vec3{27.0f, 0.0f, 47.15f}, Vec3{27.0f, k, 46.6f}],
+    ];
+}
+
+// Colors to dress in (sRGB).
+def blackHair() -> Vec3 { return srgb(26, 21, 19); }
+def brownHair() -> Vec3 { return srgb(52, 36, 27); }
+def denim() -> Vec3 { return srgb(46, 58, 82); }
+
+// Someone going round route `route`, starting `start` of the way round, at `speed`.
+struct Passer { var look: Look; var route: int64; var start: float32; var speed: float32; }
+
+// Someone standing at `at`, facing `yaw`, playing `clip`.
+struct Stander { var look: Look; var at: Vec3; var yaw: float32; var clip: String; }
+
+def passers() -> List<Passer>
+{
+    var out: List<Passer>;
+    // up the lane and round the main street
+    out.append(Passer{look("man_hoodie", 0.96f, [wearing("Purple", srgb(44, 46, 52)), wearing("LightBlue", denim()), wearing("Hair", blackHair())]), 0L, 0.075f, 1.25f});
+    out.append(Passer{look("woman_casual", 0.9f, [wearing("Hair_Blond", brownHair()), wearing("Orange", srgb(34, 34, 38))]), 0L, 0.2f, 1.08f});
+    out.append(Passer{look("man_business", 0.95f, [wearing("Hair", blackHair())]), 0L, 0.36f, 1.3f});
+    out.append(Passer{look("woman_suit", 0.91f, [wearing("Hair_Blond", blackHair()), wearing("White", srgb(236, 232, 226))]), 0L, 0.53f, 1.12f});
+    out.append(Passer{look("man_casual", 0.94f, [wearing("LightBrown", srgb(150, 36, 40)), wearing("Hair", blackHair())]), 0L, 0.7f, 1.18f});
+    out.append(Passer{look("woman_formal", 0.9f, [wearing("LimeGreen", srgb(110, 28, 48))]), 0L, 0.86f, 1.05f});
+    // along the main street
+    out.append(Passer{look("man_punk", 0.95f, List<(String, Vec3)>()), 1L, 0.18f, 1.22f});
+    out.append(Passer{look("woman_punk", 0.9f, List<(String, Vec3)>()), 1L, 0.43f, 1.1f});
+    out.append(Passer{look("man_worker", 0.96f, List<(String, Vec3)>()), 1L, 0.68f, 1.15f});
+    out.append(Passer{look("man_business", 0.97f, [wearing("Suit", srgb(78, 80, 86)), wearing("Tie", srgb(120, 28, 32)), wearing("Hair", brownHair())]), 1L, 0.93f, 1.28f});
+    return out;
+}
+
+def standers() -> List<Stander>
+{
+    let k = 0.15f;
+    var out: List<Stander>;
+    // on the payphone, at the drinks machine, in the tent's door
+    out.append(Stander{look("woman_casual", 0.9f, [wearing("Hair_Blond", blackHair()), wearing("Orange", denim()), wearing("White", srgb(210, 196, 170))]),
+                       Vec3{-1.75f, 0.0f, 41.2f}, -PI * 0.5f, String("Idle_Neutral")});
+    out.append(Stander{look("man_hoodie", 0.95f, [wearing("Purple", srgb(36, 84, 60)), wearing("LightBlue", srgb(40, 40, 44)), wearing("Hair", blackHair())]),
+                       Vec3{1.42f, 0.0f, 40.55f}, PI * 0.5f, String("Interact")});
+    out.append(Stander{look("man_casual", 0.94f, [wearing("LightBrown", srgb(70, 74, 60)), wearing("Hair", blackHair())]),
+                       Vec3{-0.27f, 0.0f, 26.45f}, -PI * 0.5f, String("Idle")});
+    // talking on the far pavement; one outside the convenience store
+    out.append(Stander{look("woman_formal", 0.89f, [wearing("LimeGreen", srgb(30, 40, 70))]), Vec3{-4.0f, k, 57.6f}, PI * 0.5f, String("Idle_Neutral")});
+    out.append(Stander{look("man_hoodie", 0.96f, [wearing("Purple", srgb(170, 150, 120)), wearing("LightBlue", denim()), wearing("Hair", blackHair())]),
+                       Vec3{-3.2f, k, 57.65f}, -PI * 0.5f, String("Idle")});
+    out.append(Stander{look("woman_suit", 0.9f, [wearing("Hair_Blond", brownHair()), wearing("Black", srgb(60, 52, 48))]), Vec3{11.5f, k, 44.45f}, 0.2f, String("Idle")});
+    return out;
+}
+
+def addPeople(scene: Scene&, r: Renderer&) -> Result<int64>
+{
+    var cast: Cast;
+    var routes: List<int64>;
+    for (corners in passerRoutes()) { routes.append(scene.addRoute(Route::loop(corners, 1.0f))); }
+    var count = 0L;
+    for (p in passers())
+    {
+        let route = routes[p.route];
+        attempt addWalker(scene, r, cast, p.look, route, scene.routes[route].length * p.start, p.speed);
+        count++;
+    }
+    for (i, s in enumerate(standers()))
+    {
+        attempt addStander(scene, r, cast, s.look, s.at, s.yaw, s.clip.cstr(), 0.4f * i as float32);
+        count++;
+    }
+    return count;
+}
+
+// ---- the scene
+
+def buildSeoul(r: Renderer&, view: View, hour: float32) -> Result<Scene>
+{
+    var scene: Scene;
+    var models: Models;
+    var b: Batches;
+    var looks = Looks{Atlas::make(4096L), Atlas::make(2048L)};
+
+    let buildings = lane();
+    for (i in Range(buildings.len()))
+    {
+        addUpperFront(b, looks, buildings[i], i);
+        addGroundFloor(b, looks, buildings[i], i);
+        addTalls(looks, buildings[i]);
+        addNeons(looks, buildings[i]);
+        attempt addRoof(b, looks, models, buildings[i], i);
+    }
+    addGround(b);
+    addStreet(b, looks);
+    attempt addProps(b, looks, models, buildings);
+
+    // the looks' meshes, each one material
+    b.add(madeRecipe(String("signs"), looks.signs.material(signEmission(), 0.25f)), looks.signMesh, Mat4::identity(), false);
+    b.add(madeRecipe(String("rooms"), looks.rooms.material(roomEmission(), 0.08f)), looks.roomMesh, Mat4::identity(), false);
+    b.add(madeRecipe(String("insides"), looks.rooms.material(0.02f, 0.6f)), looks.insideMesh, Mat4::identity(), false);
+    b.add(madeRecipe(String("glass"), makeSurface(Surface{color: srgb(14, 16, 20), roughness: 0.04f}, 4L)), looks.glassMesh,
+          Mat4::identity(), false);
+    b.add(madeRecipe(String("aluminum"), makeSurface(Surface{pattern: Pattern::Brushed, color: srgb(170, 174, 180),
+                                                             roughness: 0.4f, metallic: 1.0f}, 64L)), looks.frameMesh, Mat4::identity());
+    for (p in looks.parts)
+    {
+        b.add(madeRecipe(p.name.copy(), makeSurface(p.surface, p.size)), p.mesh, Mat4::identity(), p.shadows);
+    }
+    for (color, mesh in looks.neon)
+    {
+        let srgbColor = toSrgb3(color);
+        b.add(madeRecipe(f"neon {srgbColor.x} {srgbColor.y} {srgbColor.z}", makeSurface(Surface{color: srgbColor, roughness: 0.15f,
+                                                                                                glow: srgbColor, emission: neonEmission()}, 4L)),
+              mesh, Mat4::identity(), false);
+    }
+    attempt b.spawn(scene, r, models);
+    let people = attempt addPeople(scene, r);
+    eprint(f"flame: seoul: {b.recipes.len()} materials, {b.triangles(models) / 1000L}k triangles, {looks.lights.len()} rectangle lights, {looks.lamps.len()} lamps, {people} people");
+
+    for (t, light in looks.lights) { scene.world.spawn(Panel{Name{"sign"}, t, light}); }
+    for (at, light in looks.lamps) { scene.world.spawn(Lamp{Name{"lamp"}, Transform::at(at), light}); }
+    for (t, light in looks.spots) { scene.world.spawn(Spot{Name{"street lamp"}, t, light}); }
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    scene.setDaylight(Daylight{hour, radians(60.0f), radians(20.0f)});
+    player(scene, view, 300.0f, 4.0f);
+    // the city's glow on the clouds after the rain, against which the cables show
+    scene.environment.sky = Vec3{0.1f, 0.08f, 0.13f};
+    scene.environment.horizon = Vec3{0.42f, 0.27f, 0.21f};
+    scene.environment.skyBrightness = 0.25f;
+    scene.environment.fogStart = 30.0f;
+    scene.environment.fogEnd = 260.0f;
+    scene.environment.ambient = 0.35f;
+    scene.environment.bloom = 0.05f;
+    r.shadowDistance = 60.0f;
+    return scene;
+}
+
+def addGround(b: Batches&)
+{
+    var asphalt: MeshData;
+    addFace(asphalt, Vec3{-30.0f, 0.0f, LENGTH + STREET + 20.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 60.0f,
+            LENGTH + STREET + 30.0f, 4.0f);
+    b.add(Recipe{key: String("asphalt wet"), set: String("asphalt_04"), parallax: 0.01f, wet: 0.75f}, asphalt, Mat4::identity());
+}
+
+// ---- the lane's buildings
+
+def words(text: int8*, ground: Vec3, ink: Vec3) -> Window { return Window{Pane::Words, String(text), ground, ink}; }
+
+def floors(f: const List<int8*>&) -> List<String>
+{
+    var out: List<String>;
+    for (s in f) { out.append(String(s)); }
+    return out;
+}
+
+def shop(kind: Kind, name: int8*, ground: Vec3, ink: Vec3, light: Vec3, menu: const List<int8*>&) -> Shop
+{
+    return Shop{kind, String(name), ground, ink, light, floors(menu)};
+}
+
+def closed(name: int8* = "", ground: Vec3 = Vec3{}, ink: Vec3 = Vec3{}) -> Shop { return Shop{Kind::Shutter, String(name), ground, ink}; }
+def door() -> Shop { return Shop{Kind::Door}; }
+def tall(words: int8*, ground: Vec3, ink: Vec3) -> Tall { return Tall{String(words), ground, ink}; }
+def neon(words: int8*, color: Vec3, a: float32, y: float32, size: float32) -> Neon { return Neon{String(words), color, a, y, size}; }
+
+// A front facing the main street from its near side (+z), from x0 to x1; and from its far side (-z).
+def nearStreetFront(x0: float32, x1: float32) -> Front
+{
+    return Front{Vec3{x1, 0.0f, LENGTH}, Vec3{-1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 1.0f}, x1 - x0};
+}
+
+def farStreetFront(x0: float32, x1: float32) -> Front
+{
+    return Front{Vec3{x0, 0.0f, LENGTH + STREET}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, x1 - x0};
+}
+
+def lane() -> List<Building>
+{
+    let red = srgb(200, 30, 24);
+    let cream = srgb(255, 240, 190);
+    let white = srgb(255, 255, 255);
+    let navy = srgb(16, 30, 80);
+    let pink = Vec3{1.0f, 0.12f, 0.55f};
+    let cyan = Vec3{0.1f, 0.75f, 1.0f};
+    let warm = warmLight();
+    let cool = coolLight();
+    return [
+        // the west side, from the lane's far end to the main street
+        Building{front: westFront(-6.0f, 8.0f), floors: 4L, facade: String("long_white_tiles"), tile: 1.27f,
+                 windows: floors(["aWb", "ccD", "WDW", "DWD"]),
+                 lettered: [words("호프", cream, red), words("치킨", cream, red), words("노래방", srgb(40, 10, 60), srgb(255, 90, 220))],
+                 shop: shop(Kind::Open, "치킨 호프", cream, red, warm, ["후라이드 치킨 18000", "양념 치킨 19000", "생맥주 4000"]),
+                 talls: [tall("노래방", srgb(60, 0, 70), srgb(255, 120, 240)), tall("호프", red, srgb(255, 230, 120))], tallsFar: true},
+        Building{front: westFront(8.0f, 14.0f), floors: 3L, facade: String("exterior_wall_cladding_02"), tile: 1.99f,
+                 windows: floors(["WD", "DW", "WW"]), shop: closed("세탁소", white, srgb(20, 70, 170))},
+        Building{front: westFront(14.0f, 22.0f), floors: 5L, facade: String("square_tiled_wall"), tile: 2.0f,
+                 windows: floors(["aaC", "bCC", "CDC", "WDW", "DWD"]),
+                 lettered: [words("PC방", navy, srgb(120, 220, 255)), words("당구장", srgb(20, 70, 30), srgb(240, 255, 200))],
+                 shop: shop(Kind::Open, "김밥 분식", srgb(255, 210, 40), red, cool, ["김밥 3500", "라면 4500", "떡볶이 5000"]),
+                 talls: [tall("PC방", navy, srgb(120, 220, 255)), tall("당구장", srgb(10, 90, 40), white), tall("학원", white, navy)]},
+        Building{front: westFront(22.0f, 28.0f), floors: 3L, facade: String("white_plaster_02"), tile: 1.0f,
+                 windows: floors(["DW", "WD", "DD"]), shop: closed()},
+        Building{front: westFront(28.0f, 35.0f), floors: 4L, facade: String("rectangular_facade_tiles_02"), tile: 2.1f,
+                 windows: floors(["aWD", "DDW", "WDW", "DWD"]), lettered: [words("맥주", srgb(70, 10, 10), srgb(255, 200, 80))],
+                 shop: shop(Kind::Open, "이자카야", srgb(30, 20, 18), srgb(255, 150, 50), warm * 0.7f, ["사케 12000", "꼬치 9000"]),
+                 neons: [neon("BAR", Vec3{1.0f, 0.1f, 0.08f}, 1.6f, 1.6f, 0.45f)]},
+        Building{front: westFront(35.0f, LENGTH), floors: 4L, facade: String("long_white_tiles"), tile: 1.27f,
+                 windows: floors(["aCC", "CCD", "WDW", "DDW"]), lettered: [words("의원", srgb(240, 250, 255), srgb(20, 90, 170))],
+                 shop: shop(Kind::Open, "약국", white, srgb(20, 140, 60), cool, List<int8*>()), shopTo: 4.4f, open: 2L,
+                 talls: [tall("의원", white, srgb(20, 90, 170)), tall("치과", white, srgb(0, 130, 140))], tallsFar: true},
+        // the east side
+        Building{front: eastFront(-6.0f, 6.0f), floors: 3L, facade: String("exterior_wall_cladding_03"), tile: 1.96f,
+                 windows: floors(["WDW", "DDW", "WDD"]), shop: closed()},
+        Building{front: eastFront(6.0f, 13.0f), floors: 4L, facade: String("square_tiled_wall"), tile: 2.0f,
+                 windows: floors(["aWW", "CCD", "DWD", "WDD"]), lettered: [words("곱창", srgb(255, 240, 220), srgb(190, 30, 20))],
+                 shop: shop(Kind::Open, "곱창 구이", white, srgb(170, 20, 20), warm, ["소곱창 15000", "막창 14000", "소주 5000"]),
+                 talls: [tall("모텔", white, red), tall("사우나", srgb(0, 60, 140), white)],
+                 neons: [neon("소주", Vec3{0.2f, 1.0f, 0.3f}, 5.0f, 1.7f, 0.4f)]},
+        Building{front: eastFront(13.0f, 19.0f), floors: 3L, facade: String("exterior_wall_cladding_02"), tile: 1.99f,
+                 windows: floors(["WW", "DW", "WD"]),
+                 shop: shop(Kind::Open, "커피", srgb(60, 36, 24), srgb(255, 230, 180), warm * 0.9f, ["아메리카노 4000", "라떼 4500"]),
+                 neons: [neon("CAFE", Vec3{1.0f, 0.75f, 0.45f}, 3.0f, 1.8f, 0.35f)]},
+        Building{front: eastFront(19.0f, 27.0f), floors: 5L, facade: String("long_white_tiles"), tile: 1.27f,
+                 windows: floors(["aWD", "bCC", "CCC", "DWD", "WDW"]),
+                 lettered: [words("노래연습장", srgb(255, 250, 200), srgb(230, 30, 120)), words("학원", srgb(250, 250, 255), srgb(30, 60, 160))],
+                 shop: shop(Kind::Open, "삼겹살", white, srgb(150, 20, 30), warm, ["삼겹살 15000", "목살 15000", "된장찌개 6000"]),
+                 talls: [tall("노래연습장", srgb(255, 230, 60), srgb(220, 20, 110)), tall("호프", srgb(255, 120, 0), white)], tallsFar: true},
+        Building{front: eastFront(27.0f, 34.0f), floors: 3L, facade: String("rectangular_facade_tiles_02"), tile: 2.1f,
+                 windows: floors(["DWD", "WDW", "DDW"]), shop: door(),
+                 neons: [neon("노래방", pink, 3.5f, 3.45f, 0.42f), neon("♥", Vec3{1.0f, 0.05f, 0.1f}, 5.6f, 3.45f, 0.4f)]},
+        Building{front: eastFront(34.0f, LENGTH), floors: 4L, facade: String("exterior_wall_cladding_03"), tile: 1.96f,
+                 windows: floors(["aCC", "CDC", "WDD", "DWD"]), lettered: [words("약국", white, srgb(20, 140, 60))],
+                 shop: shop(Kind::Open, "편의점 24시", srgb(0, 110, 190), white, cool * 1.3f, List<int8*>()), shopFrom: 4.6f, open: 1L},
+        // across the lane's far end
+        Building{front: Front{Vec3{WIDTH * 0.5f, 0.0f, -6.0f}, Vec3{-1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 1.0f}, WIDTH},
+                 floors: 4L, facade: String("square_tiled_wall"), tile: 2.0f, windows: floors(["W", "D", "W", "D"]), shop: door()},
+        // the corners, round onto the main street
+        Building{front: nearStreetFront(-14.5f, -WIDTH * 0.5f), floors: 4L, facade: String("long_white_tiles"), tile: 1.27f,
+                 windows: floors(["CCCC", "CDCC", "WDWD", "DDWW"]),
+                 shop: shop(Kind::Open, "휴대폰", navy, cyan, cool, List<int8*>()), open: 1L},
+        Building{front: nearStreetFront(WIDTH * 0.5f, 14.5f), floors: 4L, facade: String("exterior_wall_cladding_03"), tile: 1.96f,
+                 windows: floors(["CCCC", "DCCD", "WDDW", "DWWD"]),
+                 shop: shop(Kind::Open, "편의점", srgb(0, 110, 190), white, cool * 1.3f, List<int8*>()), open: 2L},
+        // the main street's far side
+        Building{front: farStreetFront(-30.0f, -16.0f), floors: 6L, facade: String("rectangular_facade_tiles_02"), tile: 2.1f,
+                 windows: floors(["aaaaa", "bbbbb", "CCDCC", "WDWDW", "DWDWD", "WWDDW"]),
+                 lettered: [words("사우나", srgb(0, 40, 120), white), words("헬스", srgb(250, 250, 250), red)],
+                 shop: shop(Kind::Open, "24시 사우나", srgb(0, 50, 140), white, cool, List<int8*>())},
+        Building{front: farStreetFront(-16.0f, -4.0f), floors: 7L, facade: String("long_white_tiles"), tile: 1.27f,
+                 windows: floors(["aaaa", "bbbb", "CCCC", "CDCC", "WDWD", "DWDW", "WWDD"]),
+                 lettered: [words("PC방", navy, srgb(120, 220, 255)), words("노래방", srgb(60, 0, 70), srgb(255, 120, 240))],
+                 shop: shop(Kind::Open, "삼겹살 고기", srgb(250, 250, 240), red, warm, ["삼겹살 15000", "냉면 9000"]),
+                 talls: [tall("PC방", navy, srgb(120, 220, 255)), tall("노래방", srgb(60, 0, 70), srgb(255, 120, 240)), tall("호프", red, white)]},
+        Building{front: farStreetFront(-4.0f, 7.0f), floors: 6L, facade: String("square_tiled_wall"), tile: 2.0f,
+                 windows: floors(["aaaa", "CCCC", "bbbb", "WDWD", "DWDW", "WDDW"]),
+                 lettered: [words("치킨", srgb(255, 200, 0), red), words("당구장", srgb(10, 90, 40), white)],
+                 shop: shop(Kind::Open, "치킨", srgb(255, 200, 0), red, warm, ["치킨 18000", "맥주 4000"]),
+                 talls: [tall("당구장", srgb(10, 90, 40), white), tall("모텔", white, red)], tallsFar: true},
+        Building{front: farStreetFront(7.0f, 18.0f), floors: 5L, facade: String("exterior_wall_cladding_02"), tile: 1.99f,
+                 windows: floors(["aaaa", "CCDC", "WDWD", "DWWD", "WDDW"]), lettered: [words("학원", white, navy)],
+                 shop: shop(Kind::Open, "약국", white, srgb(20, 140, 60), cool, List<int8*>())},
+        Building{front: farStreetFront(18.0f, 30.0f), floors: 7L, facade: String("exterior_wall_cladding_03"), tile: 1.96f,
+                 windows: floors(["aaaa", "bbbb", "CCCC", "WDWD", "DWDW", "WDWW", "DDWD"]),
+                 lettered: [words("노래방", srgb(60, 0, 70), srgb(255, 120, 240)), words("모텔", white, red)],
+                 shop: shop(Kind::Open, "국밥", srgb(240, 230, 210), srgb(40, 30, 20), warm, ["순대국밥 9000", "소주 5000"])},
+    ];
+}
+
+test "a face light shines the way it faces, its height up the up it's given"
+{
+    var looks = Looks{Atlas::make(16L), Atlas::make(16L)};
+    let cases = [(Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f}), (Vec3{0.0f, 0.0f, -1.0f}, Vec3{0.0f, 1.0f, 0.0f}),
+                 (Vec3{0.0f, -1.0f, 0.0f}, Vec3{0.0f, 0.0f, 1.0f}), (Vec3{0.6f, 0.0f, 0.8f}, Vec3{0.0f, 0.8f, 0.6f})];
+    for (facing, up in cases)
+    {
+        faceLight(looks, Vec3{1.0f, 2.0f, 3.0f}, facing, up, 2.0f, 1.0f, Vec3{1.0f, 0.5f, 0.25f}, 2.0f, 5.0f);
+    }
+    for (i in Range(cases.len()))
+    {
+        let t = looks.lights[i].0;
+        let facing = normalize(cases[i].0);
+        let up = normalize(cases[i].1 - facing * dot(cases[i].1, facing));
+        expect(distance(t.forward(), facing) < 1e-3f);
+        expect(distance(t.up(), up) < 1e-3f);
+        // (the renderer lights what's in front of the rectangle its right and up span: cross(right, up))
+        expect(distance(cross(t.right(), t.up()), facing) < 1e-3f);
+    }
+    // its color by its peak, the peak into its intensity
+    expect(absf(looks.lights[0].1.color.x - 1.0f) < 1e-6f && absf(looks.lights[0].1.intensity - 2.0f) < 1e-6f);
+}
+
+test "the lane's signs, shopfronts and windows light the lane, not the walls behind them"
+{
+    var looks = Looks{Atlas::make(4096L), Atlas::make(2048L)};
+    var b: Batches;
+    let buildings = lane();
+    for (i in Range(buildings.len()))
+    {
+        addUpperFront(b, looks, buildings[i], i);
+        addGroundFloor(b, looks, buildings[i], i);
+        addTalls(looks, buildings[i]);
+        addNeons(looks, buildings[i]);
+    }
+    expect(looks.lights.len() > 150L);
+    // each one-sided light toward the lane's middle (or, on the main street, the street's)
+    var wrong = 0L;
+    for (t, light in looks.lights)
+    {
+        if (light.twoSided) { continue; }
+        let p = t.position;
+        // (the lane's far end faces up it)
+        let middle = p.z > LENGTH - 0.5f ? Vec3{p.x, p.y, LENGTH + STREET * 0.5f} : (p.z < -5.5f ? Vec3{p.x, p.y, 0.0f} : Vec3{0.0f, p.y, p.z});
+        if (dot(t.forward(), middle - p) <= 0.0f)
+        {
+            eprint(f"facing away: at {p.x} {p.y} {p.z}, facing {t.forward().x} {t.forward().y} {t.forward().z}");
+            wrong++;
+        }
+    }
+    expect(wrong == 0L);
+    // and every sign fits its atlas
+    expect(looks.signs.y + looks.signs.row <= looks.signs.image.height && looks.rooms.y + looks.rooms.row <= looks.rooms.image.height);
+}
+
+test "the passers-by keep clear of what stands in the lane and on the pavements, of the walls, and of each other"
+{
+    var looks = Looks{Atlas::make(4096L), Atlas::make(2048L)};
+    var b: Batches;
+    var models: Models;
+    let buildings = lane();
+    expect(addProps(b, looks, models, buildings).isOk());
+    expect(looks.standing.len() > 30L);
+    let clear = (p: Vec3, room: float32) => {
+        var nearest = 100.0f;
+        for (box in looks.standing)
+        {
+            let dx = maxf(maxf(box.lo.x - p.x, p.x - box.hi.x), 0.0f);
+            let dz = maxf(maxf(box.lo.z - p.z, p.z - box.hi.z), 0.0f);
+            nearest = minf(nearest, sqrtf(dx * dx + dz * dz));
+        }
+        // in the lane between its walls, on the main street between its fronts (but for the lane's mouth)
+        let mouth = absf(p.x) < WIDTH * 0.5f;
+        let walls = p.z < LENGTH ? WIDTH * 0.5f - absf(p.x) : minf(mouth ? 100.0f : p.z - LENGTH, LENGTH + STREET - p.z);
+        return minf(nearest, walls) >= room;
+    };
+    var ways: List<Route>;
+    for (corners in passerRoutes()) { ways.append(Route::loop(corners, 1.0f)); }
+    var blocked = 0L;
+    for (way in ways)
+    {
+        var d = 0.0f;
+        while (d < way.length)
+        {
+            let p = way.at(d).0;
+            // a shoulder's width
+            if (!clear(p, 0.28f)) { eprint(f"a way blocked at {p.x} {p.y} {p.z}"); blocked++; }
+            d += 0.1f;
+        }
+    }
+    expect(blocked == 0L);
+    blocked = 0L;
+    // the standers have room, and stand off the ways (two shoulders' width), on the ground or the pavement
+    for (s in standers())
+    {
+        expect(clear(s.at, 0.2f));
+        for (way in ways)
+        {
+            var d = 0.0f;
+            while (d < way.length)
+            {
+                let p = way.at(d).0;
+                if (distance(Vec3{p.x, 0.0f, p.z}, Vec3{s.at.x, 0.0f, s.at.z}) < 0.55f) { eprint(f"a stander at {s.at.x} {s.at.z} in the way"); blocked++; }
+                d += 0.1f;
+            }
+        }
+        expect(near(s.at.y, s.at.z > LENGTH && absf(s.at.x) > WIDTH * 0.5f ? 0.15f : 0.0f));
+    }
+    expect(blocked == 0L);
+    blocked = 0L;
+    // and the ways keep apart where they run side by side the other way
+    for (i in Range(400L))
+    {
+        let a = ways[0].at(ways[0].length * i as float32 / 400.0f);
+        for (j in Range(400L))
+        {
+            let b2 = ways[1].at(ways[1].length * j as float32 / 400.0f);
+            if (dot(a.1, b2.1) < -0.9f && distance(a.0, b2.0) < 0.75f) { blocked++; }
+        }
+    }
+    expect(blocked == 0L);
+}

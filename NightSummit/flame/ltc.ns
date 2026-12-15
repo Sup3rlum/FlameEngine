@@ -1,0 +1,583 @@
+// flame::ltc - the table behind the renderer's rectangle lights (lit signs, windows, screens): Heitz, Dupuy, Hill and
+// Neubelt's linearly transformed cosines ("Real-Time Polygonal-Light Shading with Linearly Transformed Cosines",
+// 2016), fitted here.
+//
+// How much light a polygon sends through GGX's lobe has no closed form; through the clamped cosine it has one
+// (Lambert's, edge by edge). And a 3x3 matrix can turn the cosine into a lobe very like GGX's: so for each roughness
+// and angle of view the table holds the matrix that does it best (its inverse, which brings a light's corners into
+// the cosine's space), how much light the lobe reflects in all, and how much of that is Fresnel's part. `fit` makes
+// the table (fit-ltc.ns writes it to shaders/ltc.bin, which the renderer reads); `quadIntegral` is the lighting
+// pass's integral, here to be checked against brute force.
+
+import std::math;
+import std::io;
+import std::string;
+import std::collections;
+import std::thread;
+
+const LTC_SIZE = 64L;          // roughnesses (0 to 1, across) and angles of view (down: sqrt(1 - cos), 0 to 1)
+const SAMPLES = 32L;       // to a side, for the averages and the error
+const MIN_ALPHA = 0.00001;
+const TWO_PI = 6.283185307179586;
+
+// ---- vectors and matrices, in double precision (a smooth lobe peaks near 1e10)
+
+struct D3
+{
+    var x: float64;
+    var y: float64;
+    var z: float64;
+
+    def dot(b: D3) -> float64 { return x * b.x + y * b.y + z * b.z; }
+    def cross(b: D3) -> D3 { return D3{y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x}; }
+    def length() -> float64 { return sqrt(x * x + y * y + z * z); }
+    def unit() -> D3
+    {
+        let l = sqrt(x * x + y * y + z * z);
+        return l > 0.0 ? D3{x / l, y / l, z / l} : D3{0.0, 0.0, 1.0};
+    }
+}
+
+def operator+(a: D3, b: D3) -> D3 { return D3{a.x + b.x, a.y + b.y, a.z + b.z}; }
+def operator-(a: D3, b: D3) -> D3 { return D3{a.x - b.x, a.y - b.y, a.z - b.z}; }
+def operator*(a: D3, k: float64) -> D3 { return D3{a.x * k, a.y * k, a.z * k}; }
+
+// A 3x3 matrix, by its columns.
+struct M3
+{
+    var c0: D3 = D3{1.0, 0.0, 0.0};
+    var c1: D3 = D3{0.0, 1.0, 0.0};
+    var c2: D3 = D3{0.0, 0.0, 1.0};
+
+    def apply(v: D3) -> D3 { return c0 * v.x + c1 * v.y + c2 * v.z; }
+    def times(b: const M3&) -> M3 { return M3{apply(b.c0), apply(b.c1), apply(b.c2)}; }
+    def det() -> float64 { return c0.dot(c1.cross(c2)); }
+    def transposed() -> M3 { return M3{D3{c0.x, c1.x, c2.x}, D3{c0.y, c1.y, c2.y}, D3{c0.z, c1.z, c2.z}}; }
+    // (its rows are the cross products of the other two columns, over the determinant)
+    def inverse() -> M3
+    {
+        let d = det();
+        let r0 = c1.cross(c2) * (1.0 / d);
+        let r1 = c2.cross(c0) * (1.0 / d);
+        let r2 = c0.cross(c1) * (1.0 / d);
+        return M3{r0, r1, r2}.transposed();
+    }
+}
+
+// ---- GGX
+
+// Smith's Lambda for GGX, at a direction cosTheta from the normal.
+def lambda(alpha: float64, cosTheta: float64) -> float64
+{
+    if (cosTheta >= 1.0) { return 0.0; }
+    let tan2 = (1.0 - cosTheta * cosTheta) / (cosTheta * cosTheta);
+    return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
+}
+
+// GGX's reflection, times the cosine, toward V from L (both in the frame of the normal, z up), its masking and
+// shadowing height-correlated Smith's; and how likely `sampleGgx` is to choose L.
+def ggx(V: D3, L: D3, alpha: float64) -> (float64, float64)
+{
+    if (V.z <= 0.0) { return (0.0, 0.0); }
+    let h = V + L;
+    if (h.length() < 1e-12) { return (0.0, 0.0); }
+    let H = h.unit();
+    if (H.z <= 1e-9) { return (0.0, 0.0); }
+    let sx = H.x / H.z;
+    let sy = H.y / H.z;
+    var d = 1.0 / (1.0 + (sx * sx + sy * sy) / (alpha * alpha));
+    d = d * d / (PI64 * alpha * alpha * H.z * H.z * H.z * H.z);
+    let pdf = fabs(d * H.z / (4.0 * V.dot(H)));
+    if (L.z <= 0.0) { return (0.0, pdf); }
+    let g2 = 1.0 / (1.0 + lambda(alpha, V.z) + lambda(alpha, L.z));
+    return (d * g2 / (4.0 * V.z), pdf);
+}
+
+const PI64 = 3.141592653589793;
+
+// A direction of light, chosen by GGX's distribution of normals from two numbers in [0, 1).
+def sampleGgx(V: D3, alpha: float64, u1: float64, u2: float64) -> D3
+{
+    let phi = TWO_PI * u1;
+    let r = alpha * sqrt(u2 / (1.0 - u2));
+    let n = D3{r * cos(phi), r * sin(phi), 1.0}.unit();
+    return n * (2.0 * n.dot(V)) - V;
+}
+
+// ---- the transformed cosine
+
+// The clamped cosine, carried by M (its frame x, y, z times a matrix of three numbers: m11 and m22 stretch it,
+// m13 skews it), and scaled by `magnitude`.
+struct Lobe
+{
+    var m11: float64 = 1.0;
+    var m22: float64 = 1.0;
+    var m13: float64;
+    var magnitude: float64 = 1.0;
+    var fresnel: float64;
+    var x: D3 = D3{1.0, 0.0, 0.0};
+    var y: D3 = D3{0.0, 1.0, 0.0};
+    var z: D3 = D3{0.0, 0.0, 1.0};
+    var m: M3;
+    var inverse: M3;
+    var det: float64 = 1.0;
+
+    def update()
+    {
+        m = M3{x, y, z}.times(M3{D3{m11, 0.0, 0.0}, D3{0.0, m22, 0.0}, D3{m13, 0.0, 1.0}});
+        inverse = m.inverse();
+        det = fabs(m.det());
+    }
+
+    // Its density toward L (times the magnitude).
+    def eval(L: D3) -> float64
+    {
+        let original = inverse.apply(L).unit();
+        let l = m.apply(original).length();
+        let jacobian = det / (l * l * l);
+        let cosine = original.z > 0.0 ? original.z / PI64 : 0.0;
+        return magnitude * cosine / jacobian;
+    }
+
+    // A direction chosen by it, from two numbers in [0, 1).
+    def sample(u1: float64, u2: float64) -> D3
+    {
+        let theta = acos(sqrt(u1));
+        let phi = TWO_PI * u2;
+        return m.apply(D3{sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta)}).unit();
+    }
+}
+
+// GGX's integral over the hemisphere toward V (how much it reflects, by Monte Carlo over its own samples), the
+// part of that Fresnel's (1 - V.H)^5 weighs, and the lobe's mean direction.
+def averages(V: D3, alpha: float64) -> (float64, float64, D3)
+{
+    var norm = 0.0;
+    var fresnel = 0.0;
+    var mean = D3{0.0, 0.0, 0.0};
+    for (j in Range(SAMPLES))
+    {
+        for (i in Range(SAMPLES))
+        {
+            let L = sampleGgx(V, alpha, (i as float64 + 0.5) / SAMPLES as float64, (j as float64 + 0.5) / SAMPLES as float64);
+            let (value, pdf) = ggx(V, L, alpha);
+            if (pdf <= 0.0) { continue; }
+            let weight = value / pdf;
+            let VdotH = V.dot((V + L).unit());
+            let f = 1.0 - (VdotH > 0.0 ? VdotH : 0.0);
+            norm += weight;
+            fresnel += weight * f * f * f * f * f;
+            mean = mean + L * weight;
+        }
+    }
+    let n = (SAMPLES * SAMPLES) as float64;
+    mean.y = 0.0;     // (isotropic: none of it is out of the plane of V and the normal)
+    return (norm / n, fresnel / n, mean.unit());
+}
+
+// How far the lobe is from GGX: |difference|^3, sampled by both and weighed by both densities (multiple importance).
+def error(lobe: const Lobe&, V: D3, alpha: float64) -> float64
+{
+    var sum = 0.0;
+    for (j in Range(SAMPLES))
+    {
+        for (i in Range(SAMPLES))
+        {
+            let u1 = (i as float64 + 0.5) / SAMPLES as float64;
+            let u2 = (j as float64 + 0.5) / SAMPLES as float64;
+            sum += errorToward(lobe, lobe.sample(u1, u2), V, alpha);
+            sum += errorToward(lobe, sampleGgx(V, alpha, u1, u2), V, alpha);
+        }
+    }
+    return sum / (SAMPLES * SAMPLES) as float64;
+}
+
+def errorToward(lobe: const Lobe&, L: D3, V: D3, alpha: float64) -> float64
+{
+    let (brdf, pdfBrdf) = ggx(V, L, alpha);
+    let ltc = lobe.eval(L);
+    let densities = ltc / lobe.magnitude + pdfBrdf;
+    if (densities <= 0.0) { return 0.0; }
+    let e = fabs(brdf - ltc);
+    return e * e * e / densities;
+}
+
+// The lobe with its three numbers set to p (m11, m22, m13; round, just m11, when isotropic).
+def configured(lobe: Lobe, p: D3, isotropic: bool) -> Lobe
+{
+    var out = lobe;
+    out.m11 = p.x > 1e-7 ? p.x : 1e-7;
+    out.m22 = isotropic ? out.m11 : (p.y > 1e-7 ? p.y : 1e-7);
+    out.m13 = isotropic ? 0.0 : p.z;
+    out.update();
+    return out;
+}
+
+def cost(lobe: const Lobe&, p: D3, isotropic: bool, V: D3, alpha: float64) -> float64
+{
+    return error(configured(lobe, p, isotropic), V, alpha);
+}
+
+// Nelder and Mead's simplex search for the lobe's three numbers, from `start`, the simplex `step` wide.
+def nelderMead(lobe: const Lobe&, start: D3, step: float64, isotropic: bool, V: D3, alpha: float64) -> D3
+{
+    var s = [start, start + D3{step, 0.0, 0.0}, start + D3{0.0, step, 0.0}, start + D3{0.0, 0.0, step}];
+    var f = List<float64>();
+    for (p in s) { f.append(cost(lobe, p, isotropic, V, alpha)); }
+    var lo = 0L;
+    for (iteration in Range(100L))
+    {
+        lo = 0L;
+        var hi = 0L;
+        var next = 0L;      // the second highest
+        for (i in Range(1L, 4L))
+        {
+            if (f[i] < f[lo]) { lo = i; }
+            if (f[i] > f[hi]) { next = hi; hi = i; }
+            else if (f[i] > f[next]) { next = i; }
+        }
+        let a = fabs(f[lo]);
+        let b = fabs(f[hi]);
+        if (2.0 * fabs(a - b) < (a + b) * 1e-5) { break; }
+        var o = D3{0.0, 0.0, 0.0};
+        for (i in Range(4L)) { if (i != hi) { o = o + s[i]; } }
+        o = o * (1.0 / 3.0);
+        let reflected = o + (o - s[hi]);
+        let fr = cost(lobe, reflected, isotropic, V, alpha);
+        if (fr < f[next])
+        {
+            if (fr < f[lo])
+            {
+                let expanded = o + (o - s[hi]) * 2.0;
+                let fe = cost(lobe, expanded, isotropic, V, alpha);
+                if (fe < fr) { s[hi] = expanded; f[hi] = fe; continue; }
+            }
+            s[hi] = reflected;
+            f[hi] = fr;
+            continue;
+        }
+        let contracted = o - (o - s[hi]) * 0.5;
+        let fc = cost(lobe, contracted, isotropic, V, alpha);
+        if (fc < f[hi]) { s[hi] = contracted; f[hi] = fc; continue; }
+        for (k in Range(4L))
+        {
+            if (k == lo) { continue; }
+            s[k] = s[lo] + (s[k] - s[lo]) * 0.5;
+            f[k] = cost(lobe, s[k], isotropic, V, alpha);
+        }
+    }
+    return s[lo];
+}
+
+// The view, and GGX's alpha, of the table's entry at roughness a and angle t.
+def entryOf(a: int64, t: int64) -> (D3, float64)
+{
+    let x = t as float64 / (LTC_SIZE - 1L) as float64;
+    let ct = 1.0 - x * x;
+    let theta = acos(ct) < 1.57 ? acos(ct) : 1.57;
+    let roughness = a as float64 / (LTC_SIZE - 1L) as float64;
+    let alpha = roughness * roughness > MIN_ALPHA ? roughness * roughness : MIN_ALPHA;
+    return (D3{sin(theta), 0.0, cos(theta)}, alpha);
+}
+
+// The lobe for roughness a and angle t, starting from the one fitted before it (the next rougher one's, looking
+// straight down; else the same roughness's, the next angle up).
+def fitOne(previous: const Lobe&, a: int64, t: int64) -> Lobe
+{
+    let (V, alpha) = entryOf(a, t);
+    var lobe = previous;
+    let (magnitude, fresnel, mean) = averages(V, alpha);
+    lobe.magnitude = magnitude;
+    lobe.fresnel = fresnel;
+    let isotropic = t == 0L;
+    if (isotropic)
+    {
+        lobe.x = D3{1.0, 0.0, 0.0};
+        lobe.y = D3{0.0, 1.0, 0.0};
+        lobe.z = D3{0.0, 0.0, 1.0};
+        lobe.m13 = 0.0;
+    }
+    else
+    {
+        lobe.x = D3{mean.z, 0.0, -mean.x};
+        lobe.y = D3{0.0, 1.0, 0.0};
+        lobe.z = mean;
+    }
+    lobe.update();
+    let best = nelderMead(lobe, D3{lobe.m11, lobe.m22, lobe.m13}, 0.05, isotropic, V, alpha);
+    return configured(lobe, best, isotropic);
+}
+
+def fitRow(first: const Lobe&, a: int64) -> List<Lobe>
+{
+    var out = List<Lobe>();
+    out.append(first);
+    var lobe = first;
+    for (t in Range(1L, LTC_SIZE))
+    {
+        lobe = fitOne(lobe, a, t);
+        out.append(lobe);
+    }
+    return out;
+}
+
+// Every entry's lobe, at a + t * LTC_SIZE: first those looking straight down, from rough to smooth, each from the last;
+// then each roughness's row, on every core.
+def fit() -> List<Lobe>
+{
+    var column = List<Lobe>::filled(Lobe{}, LTC_SIZE);
+    var seed = Lobe{};
+    seed.update();
+    for (k in Range(LTC_SIZE))
+    {
+        let a = LTC_SIZE - 1L - k;
+        seed = fitOne(seed, a, 0L);
+        column[a] = seed;
+    }
+    var rows = List<List<Lobe>>();
+    for (a in Range(LTC_SIZE)) { rows.append(List<Lobe>()); }
+    var pool = ThreadPool(0);
+    pool.grain = 1;
+    parallel(pool) for (a in Range(LTC_SIZE)) { rows[a] = fitRow(column[a], a); }
+    var out = List<Lobe>::filled(Lobe{}, LTC_SIZE * LTC_SIZE);
+    for (a in Range(LTC_SIZE)) { for (t in Range(LTC_SIZE)) { out[a + t * LTC_SIZE] = rows[a][t]; } }
+    return out;
+}
+
+// ---- the table, as the lighting pass reads it
+
+// Two 64x64 RGBA images of 32-bit floats, one after the other: the inverse matrix's four numbers that aren't 0 or
+// 1 (scaled to make the middle one 1: mat3((x, 0, y), (0, 1, 0), (z, 0, w)) by columns), then the magnitude and
+// Fresnel's part (z and w unused).
+struct Table
+{
+    var inverses: List<float32>;
+    var amplitudes: List<float32>;
+
+    def bytes() -> String
+    {
+        var out: String;
+        for (v in inverses) { var f = v; out.appendBytes(&f as int8*, 4L); }
+        for (v in amplitudes) { var f = v; out.appendBytes(&f as int8*, 4L); }
+        return out;
+    }
+
+    // The inverse matrix at roughness a and angle t.
+    def inverseAt(a: int64, t: int64) -> M3
+    {
+        let at = (a + t * LTC_SIZE) * 4L;
+        let v = (i: int64) => inverses[at + i] as float64;
+        return M3{D3{v(0L), 0.0, v(1L)}, D3{0.0, 1.0, 0.0}, D3{v(2L), 0.0, v(3L)}};
+    }
+
+    def magnitudeAt(a: int64, t: int64) -> float64 { return amplitudes[(a + t * LTC_SIZE) * 4L] as float64; }
+    def fresnelAt(a: int64, t: int64) -> float64 { return amplitudes[(a + t * LTC_SIZE) * 4L + 1L] as float64; }
+}
+
+def tableOf(lobes: const List<Lobe>&) -> Table
+{
+    var out = Table{};
+    for (lobe in lobes)
+    {
+        // (only what an isotropic lobe has: no part of y but its own)
+        var m = lobe.m;
+        m.c0.y = 0.0;
+        m.c1.x = 0.0;
+        m.c1.z = 0.0;
+        m.c2.y = 0.0;
+        let inv = m.inverse();
+        let k = 1.0 / inv.c1.y;
+        out.inverses.append((inv.c0.x * k) as float32);
+        out.inverses.append((inv.c0.z * k) as float32);
+        out.inverses.append((inv.c2.x * k) as float32);
+        out.inverses.append((inv.c2.z * k) as float32);
+        out.amplitudes.append(lobe.magnitude as float32);
+        out.amplitudes.append(lobe.fresnel as float32);
+        out.amplitudes.append(0.0f);
+        out.amplitudes.append(0.0f);
+    }
+    return out;
+}
+
+def readTable(path: const String&) -> Result<Table>
+{
+    let bytes = attempt readFile(path) else "reading the area lights' table (run fit-ltc.ns?)";
+    let n = LTC_SIZE * LTC_SIZE * 4L;
+    if (bytes.len() != n * 8L) { return Error("the area lights' table isn't 64x64 twice"); }
+    let floats = bytes.cstr() as float32*;
+    var out = Table{};
+    for (i in Range(n)) { out.inverses.append(floats[i]); }
+    for (i in Range(n)) { out.amplitudes.append(floats[n + i]); }
+    return out;
+}
+
+// ---- the integral over a polygon (the lighting pass's and global illumination's, in area.glsl)
+
+// An edge's part in Lambert's formula for the clamped cosine's integral over a polygon (of unit vectors a to b).
+def edge(a: D3, b: D3) -> float64
+{
+    let c = a.dot(b);
+    let x = c > 0.9999999 ? 0.9999999 : (c < -0.9999999 ? -0.9999999 : c);
+    let theta = acos(x);
+    return (a.x * b.y - a.y * b.x) * theta / sin(theta) / TWO_PI;
+}
+
+// The clamped cosine's integral over a quad (its corners relative to the point, in the cosine's space), clipped
+// to the horizon: edge by edge, cutting any that crosses it and closing the cut along it. Positive when the corners
+// go round counterclockwise seen from above (from +z, looking down).
+def quadIntegral(p: const List<D3>&) -> float64
+{
+    var sum = 0.0;
+    var exit = D3{0.0, 0.0, 0.0};
+    var entry = D3{0.0, 0.0, 0.0};
+    var cut = false;
+    for (i in Range(4L))
+    {
+        let a = p[i];
+        let b = p[(i + 1L) % 4L];
+        let up = a.z > 0.0;
+        if (up && b.z > 0.0) { sum += edge(a.unit(), b.unit()); }
+        else if (up != (b.z > 0.0))
+        {
+            var c = a + (b - a) * (a.z / (a.z - b.z));
+            c.z = 0.0;
+            if (up) { sum += edge(a.unit(), c.unit()); exit = c; }
+            else { sum += edge(c.unit(), b.unit()); entry = c; }
+            cut = true;
+        }
+    }
+    if (cut) { sum += edge(exit.unit(), entry.unit()); }
+    return sum;
+}
+
+def transformed(m: const M3&, p: const List<D3>&) -> List<D3>
+{
+    var out = List<D3>();
+    for (v in p) { out.append(m.apply(v)); }
+    return out;
+}
+
+// ---- brute force, to check the table and the integral against
+
+// Whether a ray from the origin along d meets the convex quad p.
+def meets(d: D3, p: const List<D3>&) -> bool
+{
+    let n = (p[1] - p[0]).cross(p[3] - p[0]);
+    let along = d.dot(n);
+    if (fabs(along) < 1e-12) { return false; }
+    let t = p[0].dot(n) / along;
+    if (t <= 0.0) { return false; }
+    let q = d * t;
+    var sign = 0.0;
+    for (i in Range(4L))
+    {
+        let side = (p[(i + 1L) % 4L] - p[i]).cross(q - p[i]).dot(n);
+        if (sign == 0.0) { sign = side; }
+        else if (side * sign < 0.0) { return false; }
+    }
+    return true;
+}
+
+// GGX's reflection of a quad of radiance 1 toward V, by Monte Carlo over n x n of its samples.
+def bruteGgx(V: D3, alpha: float64, p: const List<D3>&, n: int64) -> float64
+{
+    var sum = 0.0;
+    for (j in Range(n))
+    {
+        for (i in Range(n))
+        {
+            let L = sampleGgx(V, alpha, (i as float64 + 0.5) / n as float64, (j as float64 + 0.5) / n as float64);
+            if (!meets(L, p)) { continue; }
+            let (value, pdf) = ggx(V, L, alpha);
+            if (pdf > 0.0) { sum += value / pdf; }
+        }
+    }
+    return sum / (n * n) as float64;
+}
+
+// The clamped cosine's integral over a quad (over pi, as the table's are), by Monte Carlo.
+def bruteCosine(p: const List<D3>&, n: int64) -> float64
+{
+    var hits = 0L;
+    for (j in Range(n))
+    {
+        for (i in Range(n))
+        {
+            let u1 = (i as float64 + 0.5) / n as float64;
+            let u2 = (j as float64 + 0.5) / n as float64;
+            let r = sqrt(u1);
+            let d = D3{r * cos(TWO_PI * u2), r * sin(TWO_PI * u2), sqrt(1.0 - u1)};
+            if (meets(d, p)) { hits++; }
+        }
+    }
+    return hits as float64 / (n * n) as float64;
+}
+
+// A rectangle centered at c, its half sides r and u, corners counterclockwise seen from the side r x u points to.
+def rectangle(c: D3, r: D3, u: D3) -> List<D3>
+{
+    return [c - r - u, c + r - u, c + r + u, c - r + u];
+}
+
+def relative(a: float64, b: float64) -> float64 { return fabs(a - b) / fabs(b); }
+
+test "a rectangle's cosine integral, clipped to the horizon, is what brute force finds"
+{
+    // overhead, corners going round counterclockwise seen from above: positive
+    let overhead = rectangle(D3{0.3, -0.2, 1.5}, D3{0.8, 0.0, 0.0}, D3{0.0, 0.5, 0.0});
+    expect(relative(quadIntegral(overhead), bruteCosine(overhead, 400L)) < 0.01);
+    // the other way round: negative
+    let reversed = rectangle(D3{0.3, -0.2, 1.5}, D3{0.0, 0.5, 0.0}, D3{0.8, 0.0, 0.0});
+    expect(relative(-quadIntegral(reversed), bruteCosine(overhead, 400L)) < 0.01);
+    // standing on the horizon, half below it, facing the point (so its corners go round clockwise from above)
+    let standing = rectangle(D3{0.0, 2.0, 0.2}, D3{1.0, 0.0, 0.0}, D3{0.0, 0.0, 0.7});
+    let clipped = -quadIntegral(standing);
+    expect(clipped > 0.0);
+    expect(relative(clipped, -quadIntegral(rectangle(D3{0.0, 2.0, 0.45}, D3{1.0, 0.0, 0.0}, D3{0.0, 0.0, 0.45}))) < 1e-9);
+    expect(relative(clipped, bruteCosine(standing, 1200L)) < 0.01);
+    // all of it below: nothing
+    expect(quadIntegral(rectangle(D3{0.0, 0.0, -1.0}, D3{1.0, 0.0, 0.0}, D3{0.0, 1.0, 0.0})) == 0.0);
+}
+
+test "a fitted lobe is near GGX's: for a rough surface seen from above, near the cosine"
+{
+    var seed = Lobe{};
+    seed.update();
+    let lobe = fitOne(seed, LTC_SIZE - 1L, 0L);
+    let (V, alpha) = entryOf(LTC_SIZE - 1L, 0L);
+    expect(alpha == 1.0);
+    expect(lobe.m11 > 0.8 && lobe.m11 < 1.25);
+    // (GGX this rough reflects 0.3069 of the light, by a fine grid over the hemisphere)
+    expect(fabs(lobe.magnitude - 0.3069) < 0.005);
+    expect(error(lobe, V, alpha) < error(seed, V, alpha));
+}
+
+test "the table's lobes reflect a rectangle about as GGX does (shaders/ltc.bin)"
+{
+    let table = readTable("shaders/ltc.bin").valueOr(Table{});
+    expect(table.inverses.len() == LTC_SIZE * LTC_SIZE * 4L);
+    // rough to fairly smooth, from above to low: a sign on a wall, and a ceiling light
+    let lights = [rectangle(D3{1.5, 0.3, 1.0}, D3{0.0, 0.6, 0.0}, D3{0.0, 0.0, 0.4}),
+                  rectangle(D3{-0.5, 0.0, 2.0}, D3{0.0, 1.0, 0.0}, D3{1.0, 0.0, 0.0})];
+    // off by little of all the lobe reflects; where most of it falls on the light, by little of that
+    var worstOfAll = 0.0;
+    var worst = 0.0;
+    for (a in [63L, 40L, 25L])
+    {
+        for (t in [0L, 20L, 40L])
+        {
+            let (V, alpha) = entryOf(a, t);
+            let all = table.magnitudeAt(a, t);
+            for (light in lights)
+            {
+                let brute = bruteGgx(V, alpha, light, 512L);
+                let ltc = all * fabs(quadIntegral(transformed(table.inverseAt(a, t), light)));
+                if (fabs(ltc - brute) / all > worstOfAll) { worstOfAll = fabs(ltc - brute) / all; }
+                if (brute > 0.1 * all && relative(ltc, brute) > worst) { worst = relative(ltc, brute); }
+            }
+        }
+    }
+    expect(worstOfAll < 0.03);
+    expect(worst < 0.12);
+}
+

@@ -1,0 +1,16 @@
+// fit-ltc - fits the table of the renderer's rectangle lights (flame::ltc) and writes it to shaders/ltc.bin:
+//
+//     nsc fit-ltc.ns --run          (from the NightSummit folder; about half a minute on every core)
+
+import std::io;
+import std::time;
+import flame::ltc;
+
+def main() -> Result<void>
+{
+    let start = time::now();
+    let table = tableOf(fit());
+    attempt writeFile("shaders/ltc.bin", table.bytes()) else "writing shaders/ltc.bin";
+    print(f"wrote shaders/ltc.bin in {start.elapsed()}");
+    return;
+}

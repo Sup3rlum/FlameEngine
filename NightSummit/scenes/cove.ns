@@ -1,0 +1,585 @@
+// scenes::cove - a smugglers' cove in the late afternoon, built from Poly Haven's "Smuggler's Cove" models and
+// textures (CC0; `nsc fetch.ns --run cove` downloads them into assets/): a bay between two headlands of
+// photoscanned cliffs, a sandy beach with a wooden pier, a fort on the eastern headland put together from its
+// modular kit, with cannons on its walls, three ships at anchor, cargo on the beach and the pier, lanterns that light
+// up at dusk, rocks along the waterline, and ferns, grass and shrubs on the land above. The sea is a sheet of moving
+// waves that reflects the rest.
+//
+// The ground is one material in three layers, wet sand, bare rocky ground and moss over rock, mixed by weights its
+// mesh carries and where their height maps say (Renderer.layer). The plants' leaves are cut out of their cards by
+// their alpha maps, and the smallest are drawn only as far off as they would still show (Model.reach). Big meshes
+// (the cliffs and rocks, millions of triangles each) are instances, which the renderer skips when out of view;
+// everything else is merged into a mesh per material and chunk of the scene. Far off, and in the shadow maps,
+// coarser versions of the meshes stand in (flame::content's clustered).
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::renderer;
+import flame::gltf;
+import scenes::common;
+
+const PLATEAU = 9.0f;           // the headlands' tops, just under the cliffs' rims
+const WEST_EDGE = -52.0f;       // where the cliffs' faces stand, across the bay
+const EAST_EDGE = 52.0f;
+const WEST_TIP = 126.0f;        // where the headlands end, at the open sea (their cliffs' faces)
+const EAST_TIP = 118.0f;
+const WATERLINE = 6.0f;         // where the beach meets the sea in the middle of the bay (it curves out to the sides)
+const PIER_X = 16.0f;
+const PIER_START = 4.0f;        // where the pier leaves the beach
+const FORT_X = 68.0f;           // the fort's south-west tower, and how far it is to the others
+const FORT_Z = 56.0f;
+const FORT_SIZE = 43.7f;        // three thick walls' length
+
+const FORT = "modular_fort_01";
+const PIER = "modular_wooden_pier";
+
+def coveViews() -> List<View>
+{
+    return [View{Vec3{2.0f, 3.2f, -14.0f}, radians(4.0f), radians(-2.0f), 1.1f},          // from the beach, out to sea
+            View{Vec3{16.0f, 4.4f, 30.0f}, radians(20.0f), radians(-4.0f), 1.0f},          // along the pier
+            View{Vec3{68.5f, 24.6f, 99.0f}, radians(205.0f), radians(-16.0f), 1.0f},      // from the fort's north-west tower
+            View{Vec3{0.0f, 60.0f, -60.0f}, radians(0.0f), radians(-34.0f), 1.0f},         // over the bay
+            View{Vec3{5.0f, 2.5f, 95.0f}, radians(150.0f), radians(3.0f), 1.0f}];         // from the cove's mouth: fort, ship and pier
+}
+
+// ---- the ground
+
+// The ground's height at (x, z): the beach and the bay's floor between the headlands, the headlands' tops behind
+// their cliffs, and the hills behind the beach.
+def groundAt(x: float32, z: float32) -> float32
+{
+    // the beach, a crescent between the cliffs, rising 6.5 cm a meter; then the bay's floor, down to 8 m deep
+    let shore = shoreAt(x);
+    var y = z < shore ? (shore - z) * 0.065f : -minf((z - shore) * 0.15f, 8.0f);
+    let rolling = (fbm(x / 512.0f + 0.5f, z / 512.0f + 0.5f, 8L, 5L) - 0.5f) * 3.0f;
+    // the hills behind the beach
+    y = lerpf(y, PLATEAU + 1.5f + rolling, smoothstepf(-25.0f, -62.0f, z));
+    // the headlands, out to their tips at the open sea, and their far sides sloping into it: up from in front of the
+    // cliffs' faces to under their tops, and level toward their rims (so the rims stand over it)
+    let (westEdge, eastEdge, westTip, eastTip) = rimsAt(x, z);
+    let west = smoothstepf(westEdge + 4.0f, westEdge - 1.0f, x) * smoothstepf(westTip + 4.0f, westTip - 1.0f, z);
+    let east = smoothstepf(eastEdge - 4.0f, eastEdge + 1.0f, x) * smoothstepf(eastTip + 4.0f, eastTip - 1.0f, z);
+    let land = maxf(west, east) * smoothstepf(196.0f, 176.0f, absf(x));
+    // (lower toward the rims: the scans' tops are uneven, and the rims stand over the ground only where it is under all
+    // of them)
+    let fromRim = x < 0.0f ? minf(westEdge - x, westTip - z) : minf(x - eastEdge, eastTip - z);
+    let inland = smoothstepf(6.0f, 30.0f, fromRim);
+    y = lerpf(y, PLATEAU - 0.8f * (1.0f - inland) + rolling * 0.5f * inland, land);
+    // the fort's ground, level
+    let fx = maxf(maxf(FORT_X - 10.0f - x, x - FORT_X - FORT_SIZE - 10.0f), 0.0f);
+    let fz = maxf(maxf(FORT_Z - 10.0f - z, z - FORT_Z - FORT_SIZE - 10.0f), 0.0f);
+    return lerpf(y, PLATEAU - 0.1f, smoothstepf(8.0f, 0.0f, sqrtf(fx * fx + fz * fz)));
+}
+
+// Where the headlands' edges are, near (x, z): over the bay (west and east) and over the open sea (the tips), each
+// back from where the cliffs' faces stand by up to 3 m, unevenly. The ground's edge would otherwise run dead straight
+// above them, and seen from the land, it, not the scans' uneven rims, would be the skyline.
+def rimsAt(x: float32, z: float32) -> (float32, float32, float32, float32)
+{
+    return (WEST_EDGE - recede(z, 41L), EAST_EDGE + recede(z, 43L), WEST_TIP - recede(x, 47L), EAST_TIP - recede(x, 53L));
+}
+
+def recede(along: float32, seed: int64) -> float32
+{
+    return 3.0f * smoothstepf(0.3f, 0.7f, fbm(along / 24.0f + 0.5f, 0.37f, 16L, seed));
+}
+
+// How far (x, z) is inside the nearer headland's edges.
+def fromRimAt(x: float32, z: float32) -> float32
+{
+    let (west, east, westTip, eastTip) = rimsAt(x, z);
+    return x < 0.0f ? minf(west - x, westTip - z) : minf(x - east, eastTip - z);
+}
+
+// Where the beach meets the water, across the bay: further out toward the cliffs, and not quite even.
+def shoreAt(x: float32) -> float32
+{
+    return WATERLINE + 0.0032f * x * x + (fbm(x / 256.0f + 0.5f, 0.31f, 8L, 13L) - 0.5f) * 4.0f;
+}
+
+// How much of the ground's second and third layers (addGround) there is at (x, z), `y` high and rising `steep` a
+// meter: moss and grass over rock, with patches of bare, rocky ground, and more of that on slopes and toward the
+// cliffs' rims; below them, the sand (the first layer, what's left).
+def layersAt(x: float32, z: float32, y: float32, steep: float32) -> Vec2
+{
+    let jitter = (fbm(x / 128.0f + 0.5f, z / 128.0f + 0.5f, 16L, 9L) - 0.5f) * 1.6f;
+    let land = smoothstepf(2.4f, 3.6f, y + jitter);
+    let fromRim = fromRimAt(x, z);
+    let patches = smoothstepf(0.54f, 0.68f, fbm(x / 96.0f + 0.5f, z / 96.0f + 0.5f, 8L, 31L));
+    let rims = y > 6.0f ? smoothstepf(12.0f, 3.0f, fromRim) : 0.0f;
+    let rocky = maxf(maxf(patches, rims), smoothstepf(0.35f, 0.6f, steep));
+    return Vec2{land * rocky, land * (1.0f - rocky)};
+}
+
+// A texture set on the ground, a repeat every `tile` meters, varied at larger scales so the repeats don't show.
+def groundRecipe(set: const String&, tile: float32) -> Recipe
+{
+    return Recipe{key: set.copy(), set: set, uvScale: 1.0f / tile, variation: 0.8f};
+}
+
+// The ground as a grid of 1 m squares, from (-200, -200) 400 m east and 430 m north, a mesh to each 64 m chunk: sand
+// (wet toward the water), then bare, rocky ground and moss over it (layersAt), mixed in the shader where their
+// height maps say (Renderer.layer). Its uvs are those layers' weights: the shader tiles each from where it is.
+def addGround(b: Batches&) -> Result<void>
+{
+    let x0 = -200.0f;
+    let z0 = -200.0f;
+    let nx = 400L;
+    let nz = 430L;
+    let side = 64L;
+    var heights = List<float32>::withCapacity((nx + 1L) * (nz + 1L));
+    for (j in Range(nz + 1L))
+    {
+        for (i in Range(nx + 1L)) { heights.append(groundAt(x0 + i as float32, z0 + j as float32)); }
+    }
+    let at = (i: int64, j: int64) => heights[clampi(j, 0L, nz) * (nx + 1L) + clampi(i, 0L, nx)];
+    var sand = groundRecipe("coast_sand_02", 3.0f);
+    sand.key = String("cove ground");
+    sand.wetBelow = 0.3f;
+    sand.wetBand = 0.6f;
+    b.layer(sand, groundRecipe("coast_sand_rocks_02", 6.0f), groundRecipe("aerial_grass_rock", 12.0f));
+    for (cj in Range((nz + side - 1L) / side))
+    {
+        for (ci in Range((nx + side - 1L) / side))
+        {
+            let i0 = ci * side;
+            let j0 = cj * side;
+            let i1 = minl(i0 + side, nx);
+            let j1 = minl(j0 + side, nz);
+            var mesh: MeshData;
+            for (j in Range(j0, j1 + 1L))
+            {
+                for (i in Range(i0, i1 + 1L))
+                {
+                    let p = Vec3{x0 + i as float32, at(i, j), z0 + j as float32};
+                    let dx = (at(i + 1L, j) - at(i - 1L, j)) * 0.5f;
+                    let dz = (at(i, j + 1L) - at(i, j - 1L)) * 0.5f;
+                    let normal = normalize(Vec3{-dx, 1.0f, -dz});
+                    // (u along +x and v along -z, as the shader tiles the layers)
+                    let tangent = normalize(Vec3{1.0f, dx, 0.0f});
+                    let bitangent = normalize(Vec3{0.0f, -dz, -1.0f});
+                    let weights = layersAt(p.x, p.z, p.y, sqrtf(dx * dx + dz * dz));
+                    mesh.vertices.append(StaticVertex{p, normal, tangent, bitangent, weights});
+                    mesh.bounds.enclose(p);
+                }
+            }
+            let w = (i1 - i0 + 1L) as uint32;
+            for (j in Range(j1 - j0))
+            {
+                for (i in Range(i1 - i0))
+                {
+                    let a = j as uint32 * w + i as uint32;
+                    let b1 = a + 1u;
+                    let d = a + w;
+                    let c = d + 1u;
+                    // (corners in the order that keeps the face up, as Flame winds them)
+                    for (v in [a, d, c, a, c, b1]) { mesh.indices.append(v); }
+                }
+            }
+            b.add(sand, mesh, Mat4::identity(), true, cj * 100L + ci);
+        }
+    }
+    return;
+}
+
+def minl(a: int64, b: int64) -> int64 { return a < b ? a : b; }
+def clampi(x: int64, lo: int64, hi: int64) -> int64 { return x < lo ? lo : (x > hi ? hi : x); }
+
+// The sea: a sheet at the waterline out to the horizon, its waves drifting.
+def addSea(scene: Scene&, r: Renderer&, lib: Library&) -> Result<void>
+{
+    var sheet: MeshData;
+    addFace(sheet, Vec3{-1500.0f, 0.0f, 1500.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 3000.0f, 3000.0f, 14.0f);
+    let mesh = attempt r.addMesh(sheet);
+    let water = attempt lib.material(r, "sea", Surface{pattern: Pattern::Water, color: srgb(16, 46, 52), roughness: 0.05f,
+                                                       bump: 2.0f, seed: 3L, flow: 0.012f}, 512L);
+    scene.world.spawn(Prop{Name{"sea"}, Transform{}, Model{mesh, water, false}});
+    return;
+}
+
+// ---- models
+
+// How material `index` of model `model` is drawn: as it comes, or (a lantern's glass) glowing.
+def recipeOf(models: const Models&, model: int64, index: int64, lamp: bool) -> Recipe
+{
+    let source = models.models[model].materials[index];
+    var r = Recipe{key: f"{models.names[model]}/{index}", source: source};
+    if (lamp && (source.blend || source.name.contains("glass")))
+    {
+        r.key = r.key + " glowing";
+        r.glow = Vec3{1.0f, 0.62f, 0.3f};
+        r.glowStrength = 6.0f;
+    }
+    return r;
+}
+
+// The whole of a model (every part), placed by `at` and merged into the batches.
+def addModel(b: Batches&, models: Models&, name: const String&, at: const Mat4&, lamp: bool = false) -> Result<void>
+{
+    let m = attempt models.load(name);
+    for (p in models.models[m].parts)
+    {
+        if (p.material < 0L) { continue; }
+        b.add(recipeOf(models, m, p.material, lamp), p.mesh, at);
+    }
+    return;
+}
+
+// The parts of a model whose node is called `node`, placed by `at` from their own node's origin.
+def addNode(b: Batches&, models: Models&, name: const String&, node: const String&, at: const Mat4&) -> Result<void>
+{
+    let m = attempt models.load(name);
+    let found = models.models[m].named(node);
+    if (found.len() == 0L)
+    {
+        eprint(f"flame: no part called '{node}' in {name}");
+        return Error("a model has no part of that name");
+    }
+    for (i in found)
+    {
+        let p = models.models[m].parts[i];
+        if (p.material < 0L) { continue; }
+        b.add(recipeOf(models, m, p.material, false), p.mesh, at * Mat4::translate(-p.origin));
+    }
+    return;
+}
+
+// A big model (a cliff, a rock: one part, a million triangles), drawn where `at` puts it without copying it.
+def addInstance(b: Batches&, models: Models&, name: const String&, at: Transform) -> Result<void>
+{
+    let m = attempt models.load(name);
+    for (i, p in enumerate(models.models[m].parts))
+    {
+        if (p.material < 0L) { continue; }
+        b.instance(recipeOf(models, m, p.material, false), m, i, at);
+    }
+    return;
+}
+
+// ---- the cliffs and the rocks
+
+// A cliff whose face (its model's -z side) looks `yaw` round from -z (as placed turns it), from `start` on along
+// `run`: its model's end that comes first along `run` at `start`. Scaled so that its top meets the headland's: the
+// scans' rims are at 8.4 m (coastal_cliff_02) and 9.5 m (the others).
+def addCliff(b: Batches&, models: Models&, name: const String&, start: Vec3, yaw: float32, run: Vec3) -> Result<void>
+{
+    let scale = name == "coastal_cliff_02" ? 1.15f : 1.0f;
+    let m = attempt models.load(name);
+    var box: AABB;
+    for (p in models.models[m].parts) { box.enclose(p.mesh.bounds.lo); box.enclose(p.mesh.bounds.hi); }
+    let along = Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw).rotate(Vec3{1.0f, 0.0f, 0.0f});
+    let first = (dot(along, run) > 0.0f ? box.lo.x : box.hi.x) * scale;
+    attempt addInstance(b, models, name, scaled(start - along * first, yaw, scale));
+    return;
+}
+
+// The cliffs: along both sides of the bay, facing each other, and round the headlands' tips, facing the open sea.
+def addCliffs(b: Batches&, models: Models&) -> Result<void>
+{
+    let north = Vec3{0.0f, 0.0f, 1.0f};
+    let east = Vec3{1.0f, 0.0f, 0.0f};
+    let y = -0.4f;
+    // the west side, facing east
+    attempt addCliff(b, models, "coastal_cliff_02", Vec3{WEST_EDGE, y, -34.0f}, -PI * 0.5f, north);
+    attempt addCliff(b, models, "coastal_cliff_04", Vec3{WEST_EDGE, y, 6.0f}, -PI * 0.5f, north);
+    attempt addCliff(b, models, "coastal_cliff_02", Vec3{WEST_EDGE, y, WEST_TIP - 47.0f}, -PI * 0.5f, north);
+    // the east side, facing west
+    attempt addCliff(b, models, "coastal_cliff_02", Vec3{EAST_EDGE, y, -32.0f}, PI * 0.5f, north);
+    attempt addCliff(b, models, "coastal_cliff_01", Vec3{EAST_EDGE, y, 9.0f}, PI * 0.5f, north);
+    attempt addCliff(b, models, "coastal_cliff_02", Vec3{EAST_EDGE, y, EAST_TIP - 47.0f}, PI * 0.5f, north);
+    // the headlands' tips, facing north
+    attempt addCliff(b, models, "coastal_cliff_04", Vec3{WEST_EDGE + 2.0f, y, WEST_TIP}, PI, -east);
+    attempt addCliff(b, models, "coastal_cliff_02", Vec3{WEST_EDGE - 84.0f, y, WEST_TIP}, PI, -east);
+    attempt addCliff(b, models, "coastal_cliff_02", Vec3{EAST_EDGE - 2.0f, y, EAST_TIP}, PI, east);
+    attempt addCliff(b, models, "coastal_cliff_04", Vec3{EAST_EDGE + 43.0f, y, EAST_TIP}, PI, east);
+    return;
+}
+
+// The rocks: shelves of them along the waterline under the cliffs and round the headlands' tips, where the beach
+// meets the cliffs, boulders on the sand and up on the land.
+def addRocks(b: Batches&, models: Models&) -> Result<void>
+{
+    attempt addInstance(b, models, "coast_rocks_01", scaled(Vec3{-41.0f, -0.7f, 66.0f}, PI * 0.5f, 1.0f));
+    attempt addInstance(b, models, "coast_rocks_02", scaled(Vec3{42.0f, -0.6f, 84.0f}, 0.4f, 1.0f));
+    attempt addInstance(b, models, "coast_rocks_03", scaled(Vec3{-50.0f, -0.6f, 122.0f}, 1.2f, 1.0f));
+    attempt addInstance(b, models, "coast_rocks_03", scaled(Vec3{58.0f, -0.6f, 116.0f}, -0.8f, 1.1f));
+    attempt addInstance(b, models, "coast_line_01", scaled(Vec3{-55.0f, -0.4f, 18.0f}, PI * 0.5f, 1.0f));
+    attempt addInstance(b, models, "coast_line_02", scaled(Vec3{40.0f, -0.4f, 22.0f}, -PI * 0.5f, 1.0f));
+    for (name, x, z, yaw in [("coast_land_rocks_02", -44.0f, -12.0f, 0.3f), ("coast_land_rocks_03", 43.0f, -4.0f, 2.0f),
+                             ("coast_land_rocks_04", -36.0f, 30.0f, 1.0f), ("coast_land_rocks_03", 120.0f, 40.0f, 0.7f),
+                             ("coast_land_rocks_02", -80.0f, 60.0f, 2.4f), ("coast_land_rocks_04", -30.0f, -30.0f, 0.2f)])
+    {
+        attempt addInstance(b, models, name, scaled(Vec3{x, groundAt(x, z) - 0.15f, z}, yaw, 1.0f));
+    }
+    for (name, x, z, yaw in [("sand_rocks_small_01", -14.0f, -4.0f, 0.5f), ("sand_rocks_small_01", 27.0f, 1.0f, 2.1f),
+                             ("coast_rocks_05", PIER_X + 3.5f, PIER_START + 9.0f, 0.9f), ("coast_rocks_05", -24.0f, 9.0f, 2.6f),
+                             ("sand_rocks_small_01", -30.0f, 4.0f, 4.0f), ("coast_rocks_05", 33.0f, 12.0f, 1.7f)])
+    {
+        attempt addInstance(b, models, name, scaled(Vec3{x, groundAt(x, z) - 0.1f, z}, yaw, 1.0f));
+    }
+    return;
+}
+
+// ---- the plants
+
+// The distinct nodes of a model: a plant model's variants.
+def variants(models: const Models&, m: int64) -> List<String>
+{
+    var out: List<String>;
+    for (p in models.models[m].parts) { if (p.material >= 0L && !out.contains(p.name)) { out.append(p.name.copy()); } }
+    return out;
+}
+
+// Whether a plant may grow at (x, z): on land (not the beach), not steep, not in the fort or on the cliffs' faces.
+def plantable(x: float32, z: float32) -> bool
+{
+    let y = groundAt(x, z);
+    if (y < 2.4f) { return false; }
+    let slope = maxf(absf(groundAt(x + 1.0f, z) - groundAt(x - 1.0f, z)), absf(groundAt(x, z + 1.0f) - groundAt(x, z - 1.0f))) * 0.5f;
+    if (slope > 0.45f) { return false; }
+    if (x > FORT_X - 12.0f && x < FORT_X + FORT_SIZE + 12.0f && z > FORT_Z - 14.0f && z < FORT_Z + FORT_SIZE + 12.0f) { return false; }
+    if (absf(x - WEST_EDGE) < 10.0f || absf(x - EAST_EDGE) < 10.0f) { return false; }
+    if ((x < WEST_EDGE && z > WEST_TIP - 7.0f) || (x > EAST_EDGE && z > EAST_TIP - 7.0f)) { return false; }
+    return true;
+}
+
+// `count` of a plant model's variants, `lo` to `hi` times their size, where they may grow and the patches (noise)
+// allow: in tufts of `tuft` (around a spot, as wide as they are big), casting shadows or not, drawn no farther off
+// than `reach` (0: however far), merged into chunks `chunk` meters wide (for culling, and so the reach is close).
+def scatter(b: Batches&, models: Models&, name: const String&, count: int64, lo: float32, hi: float32, seed: int64,
+            patchiness: float32, tuft: int64 = 1L, shadows: bool = true, reach: float32 = 0.0f,
+            chunk: float32 = 64.0f) -> Result<void>
+{
+    let m = attempt models.load(name);
+    let kinds = variants(models, m);
+    var placed = 0L;
+    var tries = 0L;
+    while (placed < count && tries < count * 40L)
+    {
+        tries++;
+        let x = -190.0f + 380.0f * hash2(tries, 1L, seed);
+        let z = -190.0f + 316.0f * hash2(tries, 2L, seed);
+        let patch = fbm(x / 256.0f + 0.5f, z / 256.0f + 0.5f, 8L, seed + 7L);
+        if (patch < patchiness || !plantable(x, z)) { continue; }
+        for (t in Range(tuft))
+        {
+            let n = tries * 8L + t;
+            let kind = kinds[(hash2(n, 3L, seed) * kinds.len() as float32) as int64 % kinds.len()];
+            let scale = lo + (hi - lo) * hash2(n, 4L, seed);
+            let spread = t == 0L ? 0.0f : 0.12f * scale;
+            let px = x + spread * (hash2(n, 6L, seed) - 0.5f) * 2.0f;
+            let pz = z + spread * (hash2(n, 7L, seed) - 0.5f) * 2.0f;
+            let at = Vec3{px, groundAt(px, pz) - 0.03f * scale, pz};
+            let turn = placedAt(at, hash2(n, 5L, seed) * PI * 2.0f, scale);
+            for (i in models.models[m].named(kind))
+            {
+                let p = models.models[m].parts[i];
+                if (p.material < 0L) { continue; }
+                var recipe = recipeOf(models, m, p.material, false);
+                recipe.reach = reach;
+                b.add(recipe, p.mesh, turn * Mat4::translate(-p.origin), shadows, chunkOf(at, chunk));
+            }
+        }
+        placed++;
+    }
+    return;
+}
+
+def placedAt(position: Vec3, yaw: float32, scale: float32) -> Mat4 { return placed(position, yaw, scale); }
+
+def addPlants(b: Batches&, models: Models&) -> Result<void>
+{
+    // (the grass too small for its shadows to show, at the sun's shadow map's size, but its tufts many; the small
+    // plants drawn only as far off as they'd still be more than a pixel or two)
+    attempt scatter(b, models, "grass_bermuda_01", 20000L, 3.5f, 6.5f, 11L, 0.3f, 3L, false, 45.0f, 16.0f);
+    attempt scatter(b, models, "fern_02", 2400L, 1.6f, 3.2f, 23L, 0.4f, 1L, true, 110.0f, 32.0f);
+    attempt scatter(b, models, "shrub_sorrel_01", 1800L, 6.0f, 10.0f, 37L, 0.38f, 1L, true, 45.0f, 16.0f);
+    attempt scatter(b, models, "calathea_orbifolia_01", 260L, 2.0f, 3.5f, 41L, 0.48f, 1L, true, 140.0f, 32.0f);
+    attempt scatter(b, models, "anthurium_botany_01", 120L, 2.0f, 3.5f, 53L, 0.5f, 1L, true, 140.0f, 32.0f);
+    attempt scatter(b, models, "pachira_aquatica_01", 110L, 1.8f, 3.0f, 67L, 0.46f);
+    return;
+}
+
+// ---- the fort, the pier and the ships
+
+// One wall of the fort: its pieces one after another from `start`, the wall's outside facing `outward` (0: -x, as the
+// kit's pieces face; PI / 2: +z; PI: +x; -PI / 2: -z), each piece centered on the line through `start`. (A straight
+// piece of the kit runs from its node's origin along -z, as thick as it is along +x.)
+def addWall(b: Batches&, models: Models&, pieces: const List<String>&, start: Vec3, outward: float32) -> Result<void>
+{
+    let turn = Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, outward);
+    let along = turn.rotate(Vec3{0.0f, 0.0f, -1.0f});
+    var run = 0.0f;
+    for (piece in pieces)
+    {
+        let node = FORT + "_" + piece;
+        let box = attempt nodeBounds(models, FORT, node);
+        let at = Mat4::translate(start + along * run) * Mat4::rotate(turn) *
+                 Mat4::translate(Vec3{-(box.lo.x + box.hi.x) * 0.5f, 0.0f, -box.hi.z});
+        attempt addNode(b, models, FORT, node, at);
+        run += box.hi.z - box.lo.z;
+    }
+    return;
+}
+
+// The fort on the eastern headland: a round tower at each corner, thick walls toward the bay and the sea with cannons
+// on them, thin ones toward the land with the gate in the south wall, and stairs up inside.
+def addFort(b: Batches&, models: Models&) -> Result<void>
+{
+    let west = FORT_X;
+    let east = FORT_X + FORT_SIZE;
+    let south = FORT_Z;
+    let north = FORT_Z + FORT_SIZE;
+    let y = PLATEAU;
+    for (corner in [Vec3{west, y, south}, Vec3{west, y, north}, Vec3{east, y, south}, Vec3{east, y, north}])
+    {
+        attempt addNode(b, models, FORT, FORT + "_tower_round", Mat4::translate(corner));
+    }
+    let thick = [String("wall_thick_straight_01"), String("wall_thick_straight_02"), String("wall_thick_straight_01")];
+    attempt addWall(b, models, thick, Vec3{west, y, north}, 0.0f);                  // toward the bay
+    attempt addWall(b, models, thick, Vec3{east, y, north}, PI * 0.5f);             // toward the sea
+    let landward = [String("wall_thin_straight_02"), String("wall_thin_straight_01"), String("wall_thin_straight_02")];
+    attempt addWall(b, models, landward, Vec3{east, y, south}, PI);                 // toward the land
+    let gated = [String("wall_thin_straight_01"), String("wall_thin_straight_03"), String("wall_thin_gate_01"),
+                 String("wall_thin_straight_04"), String("wall_thin_straight_01")];
+    attempt addWall(b, models, gated, Vec3{west - 3.7f, y, south}, -PI * 0.5f);     // the gate, toward the hills
+    // stairs up to the bay wall, inside it
+    attempt addWall(b, models, [String("wall_stairs_straight_01")], Vec3{west + 5.6f, y, south + 34.0f}, 0.0f);
+    // cannons on the walls, between the merlons, pointing out
+    for (k in Range(4L))
+    {
+        let z = south + 12.0f + 7.0f * k as float32;
+        attempt addModel(b, models, "cannon_01", placed(Vec3{west + 0.6f, y + 7.05f, z}, PI * 0.5f));
+    }
+    for (k in Range(3L))
+    {
+        let x = west + 14.0f + 8.0f * k as float32;
+        attempt addModel(b, models, "cannon_01", placed(Vec3{x, y + 7.05f, north - 0.6f}, PI));
+    }
+    return;
+}
+
+// The pier, from the beach straight out into the bay: the kit's sections end to end (its first, which steps down to
+// the sand, a run of plain ones with a frame for hoisting cargo partway, and its last, with stairs down to the
+// water), and a few mooring posts.
+def addPier(b: Batches&, models: Models&) -> Result<void>
+{
+    let start = Vec3{PIER_X, 0.0f, PIER_START};
+    var z = 0.0f;
+    let sections = ["01", "02", "02", "03", "02", "02", "02", "03", "02", "02", "04"];
+    for (i, name in enumerate(sections))
+    {
+        let node = PIER + "_section_" + name;
+        let box = attempt nodeBounds(models, PIER, node);
+        attempt addNode(b, models, PIER, node, Mat4::translate(start + Vec3{0.0f, 0.0f, z - box.lo.z}));
+        if (i == 5L)
+        {
+            let frame = attempt nodeBounds(models, PIER, PIER + "_section_05");
+            attempt addNode(b, models, PIER, PIER + "_section_05", Mat4::translate(start + Vec3{0.0f, 0.0f, z - frame.lo.z}));
+        }
+        z += box.hi.z - box.lo.z - 0.02f;
+    }
+    attempt addNode(b, models, PIER, PIER + "_poles", placed(start + Vec3{-6.0f, 0.0f, z - 4.0f}, 0.3f));
+    attempt addNode(b, models, PIER, PIER + "_planks", placed(Vec3{PIER_X - 3.0f, groundAt(PIER_X - 3.0f, PIER_START - 3.0f) - 2.62f,
+                                                                  PIER_START - 3.0f}, 0.4f));
+    return;
+}
+
+// A lantern (its glass glowing) standing at `at`, `scale` times its size, and its flickering light.
+def addLantern(scene: Scene&, b: Batches&, models: Models&, at: Vec3, yaw: float32, scale: float32, seed: float32) -> Result<void>
+{
+    attempt addModel(b, models, "wooden_lantern_01", placed(at, yaw, scale), true);
+    let light = PointLight{Vec3{1.0f, 0.6f, 0.28f}, 8.0f, 1.2f};
+    scene.world.spawn(Torch{Name{"lantern"}, Transform::at(at + Vec3{0.0f, 0.2f * scale, 0.0f}), light,
+                            Flicker{8.0f, 0.2f, 6.0f + seed, seed}});
+    return;
+}
+
+// Cargo landed on the beach by the pier (barrels, crates, a chest, buckets), and lanterns along the pier, on the
+// fort's wall over the bay and at its gate.
+def addCargo(scene: Scene&, b: Batches&, models: Models&) -> Result<void>
+{
+    let on = (x: float32, z: float32) => Vec3{x, groundAt(x, z), z};
+    let deck = 2.67f;
+    let middle = PIER_X + 0.98f;            // the deck runs from 0.28 m west of PIER_X to 2.23 m east of it
+    attempt addModel(b, models, "wooden_barrels_01", placed(on(PIER_X - 5.5f, PIER_START - 5.0f), 0.6f));
+    attempt addModel(b, models, "treasure_chest", placed(on(PIER_X - 2.6f, PIER_START - 8.2f), 2.7f));
+    for (x, z, yaw, lift in [(PIER_X + 4.2f, PIER_START - 3.6f, 0.2f, 0.0f), (PIER_X + 4.8f, PIER_START - 3.5f, 0.25f, 0.0f),
+                             (PIER_X + 4.5f, PIER_START - 3.6f, 1.5f, 0.45f)])
+    {
+        attempt addModel(b, models, "wooden_crate_02", placed(on(x, z) + Vec3{0.0f, lift, 0.0f}, yaw));
+    }
+    for (x, z, yaw, lift in [(PIER_X + 6.0f, PIER_START - 5.2f, -0.3f, 0.0f), (PIER_X + 6.1f, PIER_START - 5.2f, -0.2f, 0.33f)])
+    {
+        attempt addModel(b, models, "wooden_crate_01", placed(on(x, z) + Vec3{0.0f, lift, 0.0f}, yaw));
+    }
+    attempt addModel(b, models, "wooden_bucket_01", placed(on(PIER_X + 3.2f, PIER_START - 5.4f), 0.4f));
+    attempt addModel(b, models, "wooden_bucket_02", placed(Vec3{middle + 0.8f, deck, PIER_START + 11.0f}, 1.1f));
+    attempt addLantern(scene, b, models, on(PIER_X + 6.0f, PIER_START - 5.2f) + Vec3{0.0f, 0.66f, 0.0f}, 0.4f, 1.2f, 0.0f);
+    // along the pier, on alternate sides of its deck
+    for (i in Range(4L))
+    {
+        let side = i % 2L == 0L ? 1.1f : -1.1f;
+        attempt addLantern(scene, b, models, Vec3{middle + side, deck, PIER_START + 7.0f + 8.0f * i as float32}, 0.3f * i as float32,
+                           1.3f, 1.7f * (i + 1L) as float32);
+    }
+    // on the fort's walk over the bay, between the cannons, and either side of its gate
+    let wall = PLATEAU + 7.05f;
+    for (k in Range(2L))
+    {
+        attempt addLantern(scene, b, models, Vec3{FORT_X + 1.2f, wall, FORT_Z + 15.5f + 14.0f * k as float32}, 0.0f, 1.4f, 3.1f + k as float32);
+    }
+    for (dx in [-2.9f, 2.9f])
+    {
+        attempt addLantern(scene, b, models, on(FORT_X + 22.2f + dx, FORT_Z - 2.4f), 0.5f, 1.5f, 5.3f + dx);
+    }
+    return;
+}
+
+def addShips(b: Batches&, models: Models&) -> Result<void>
+{
+    attempt addModel(b, models, "ship_pinnace", placed(Vec3{PIER_X + 6.6f, 0.0f, 50.0f}, 0.03f));
+    attempt addModel(b, models, "dutch_ship_large_01", placed(Vec3{-18.0f, 0.0f, 78.0f}, radians(-62.0f)));
+    attempt addModel(b, models, "dutch_ship_medium", placed(Vec3{22.0f, 0.0f, 150.0f}, radians(-120.0f)));
+    return;
+}
+
+// ---- the scene
+
+def buildCove(r: Renderer&, view: View, hour: float32) -> Result<Scene>
+{
+    var scene: Scene;
+    var models: Models;
+    var b: Batches;
+    var lib: Library;
+    attempt addGround(b);
+    attempt addCliffs(b, models);
+    attempt addRocks(b, models);
+    attempt addPlants(b, models);
+    attempt addFort(b, models);
+    attempt addPier(b, models);
+    attempt addShips(b, models);
+    attempt addCargo(scene, b, models);
+    attempt addSea(scene, r, lib);
+
+    attempt b.spawn(scene, r, models);
+    eprint(f"flame: the cove: {b.recipes.len()} materials, {b.triangles(models) / 1000L}k triangles, " +
+           f"{b.instances.len()} instances");
+
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    scene.setDaylight(Daylight{hour, radians(62.0f), 0.0f});
+    player(scene, view, 1500.0f, 10.0f);
+    scene.environment.fogStart = 120.0f;
+    scene.environment.fogEnd = 1400.0f;
+    scene.environment.fogThickness = 0.5f;
+    scene.environment.ambient = 0.45f;
+    r.shadowDistance = 160.0f;
+    return scene;
+}

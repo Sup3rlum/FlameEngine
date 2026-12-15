@@ -1,0 +1,88 @@
+#version 460
+// Blending global illumination's probes' rays (gi_trace.comp's) into their atlases (flame::gi), a workgroup a probe,
+// an invocation a texel of its tile. Each texel inside the border is a direction: its irradiance, the rays' light
+// weighted by how near they are to it (the cosine: irradiance over pi); built with -DDEPTH, its distance and
+// distance squared, weighted far more sharply toward it, each ray's no farther than draw.frame.giParams.z. Either is
+// mixed into what the texel held, keeping draw.material.w of that (hysteresis), or less where the light changed a
+// lot. Then the border copies the texels across the tile's edges from it (the octahedral map's edges fold onto
+// themselves), so filtering never reads past the tile.
+#include "common.glsl"
+#include "sky.glsl"
+
+#ifdef DEPTH
+#define TILE GI_DEPTH_TILE
+#else
+#define TILE GI_IRRADIANCE_TILE
+#endif
+#define INSIDE (TILE - 2)
+
+layout(local_size_x = TILE, local_size_y = TILE) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D rays;
+#ifdef DEPTH
+layout(set = 0, binding = 2, rgba16f) uniform image2D atlas;
+#else
+layout(set = 0, binding = 1, rgba16f) uniform image2D atlas;
+#endif
+layout(set = 0, binding = 3, rgba16f) uniform readonly image3D probes;
+
+shared vec4 rayData[GI_RAYS];
+shared vec3 rayDirs[GI_RAYS];
+shared vec4 blended[INSIDE * INSIDE];
+
+void main()
+{
+    int slot = int(gl_WorkGroupID.x);
+    ivec3 counts = ivec3(draw.frame.giCounts.xyz);
+    int i = (int(draw.material.x) + slot) % (counts.x * counts.y * counts.z);
+    if (imageLoad(probes, giProbeCoord(i)).w < 0.5) { return; }      // (the same for the whole workgroup)
+    mat3 rotation = giRotation(uint(draw.material.z));
+    for (int r = int(gl_LocalInvocationIndex); r < GI_RAYS; r += TILE * TILE)
+    {
+        rayData[r] = imageLoad(rays, ivec2(r, slot));
+        rayDirs[r] = giRayDirection(r, rotation);
+    }
+    barrier();
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    ivec2 corner = giTileCorner(i, TILE);
+    if (all(greaterThanEqual(local, ivec2(1))) && all(lessThanEqual(local, ivec2(INSIDE))))
+    {
+        vec3 dir = octDecode((vec2(local - 1) + 0.5) / float(INSIDE) * 2.0 - 1.0);
+        vec4 sum = vec4(0.0);
+        for (int r = 0; r < GI_RAYS; r++)
+        {
+#ifdef DEPTH
+            float w = pow(max(dot(dir, rayDirs[r]), 0.0), 50.0);
+            float d = min(rayData[r].a, draw.frame.giParams.z);
+            sum += vec4(d * w, d * d * w, 0.0, w);
+#else
+            float w = max(dot(dir, rayDirs[r]), 0.0);
+            sum += vec4(rayData[r].rgb * w, w);
+#endif
+        }
+        vec4 old = imageLoad(atlas, corner + local);
+        float keep = draw.material.w;
+        vec4 result = old;
+        if (sum.w > 1e-6)
+        {
+#ifdef DEPTH
+            vec4 fresh = vec4(sum.xy / sum.w, 0.0, 1.0);
+#else
+            vec4 fresh = vec4(sum.rgb / sum.w, 1.0);
+            // (a big change, the sun moving say, comes through faster)
+            vec3 change = abs(fresh.rgb - old.rgb);
+            float was = max(old.r, max(old.g, old.b));
+            if (max(change.r, max(change.g, change.b)) > 0.5 * (was + 0.05)) { keep = min(keep, 0.7); }
+#endif
+            result = mix(fresh, old, keep);
+        }
+        blended[(local.y - 1) * INSIDE + (local.x - 1)] = result;
+    }
+    barrier();
+    ivec2 from = local;
+    bool edgeX = local.x == 0 || local.x == INSIDE + 1;
+    bool edgeY = local.y == 0 || local.y == INSIDE + 1;
+    if (edgeX && edgeY) { from = ivec2(local.x == 0 ? INSIDE : 1, local.y == 0 ? INSIDE : 1); }
+    else if (edgeY) { from = ivec2(INSIDE + 1 - local.x, local.y == 0 ? 1 : INSIDE); }
+    else if (edgeX) { from = ivec2(local.x == 0 ? 1 : INSIDE, INSIDE + 1 - local.y); }
+    imageStore(atlas, corner + local, blended[(from.y - 1) * INSIDE + (from.x - 1)]);
+}

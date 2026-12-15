@@ -1,0 +1,62 @@
+#version 460
+// Automatic exposure (Environment.autoExposure): metering the lit image, as a camera does, and adapting the exposure
+// toward what makes the middle of the view as bright as draw.frame.exposure.x asks, as eyes do. One workgroup reads
+// a grid of 64 by 64 points over the image: the average is geometric (of the logarithm of each point's brightness),
+// so a patch of sky or sun counts for no more than its size, and weighted toward the middle of the view. The
+// exposure it leaves (in `exposure`, read by tonemap.frag) moves toward that one over a second or so, faster toward
+// less (into the light) than toward more, from where the last frame left it; at once on the first frame, and when
+// draw.frame.exposure.y (the seconds since the last frame) is 0. It stays between draw.frame.exposure.z and w.
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D hdrMap;
+layout(set = 0, binding = 1, r32f) uniform image2D exposure;
+
+shared float sums[256];
+shared float weights[256];
+
+void main()
+{
+    uvec2 id = gl_LocalInvocationID.xy;
+    uint i = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    float weight = 0.0;
+    for (int y = 0; y < 4; y++)
+    {
+        for (int x = 0; x < 4; x++)
+        {
+            vec2 uv = (vec2(id * 4u + uvec2(x, y)) + 0.5) / 64.0;
+            vec3 c = textureLod(hdrMap, uv, 0.0).rgb;
+            float brightness = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-4, 1e3);
+            vec2 off = uv - 0.5;
+            float w = exp(-dot(off, off) * 6.0);
+            sum += w * log(brightness);
+            weight += w;
+        }
+    }
+    sums[i] = sum;
+    weights[i] = weight;
+    barrier();
+    for (uint half_ = 128u; half_ > 0u; half_ >>= 1u)
+    {
+        if (i < half_)
+        {
+            sums[i] += sums[i + half_];
+            weights[i] += weights[i + half_];
+        }
+        barrier();
+    }
+    if (i != 0u) { return; }
+
+    vec4 e = draw.frame.exposure;
+    float average = exp(sums[0] / weights[0]);
+    float wanted = clamp(e.x / average, e.z, e.w);
+    float was = imageLoad(exposure, ivec2(0)).r;
+    float next = wanted;
+    if (was > 0.0 && e.y > 0.0)
+    {
+        float rate = wanted < was ? 3.0 : 1.5;
+        next = exp(mix(log(clamp(was, e.z, e.w)), log(wanted), 1.0 - exp(-e.y * rate)));
+    }
+    imageStore(exposure, ivec2(0), vec4(next));
+}

@@ -1,0 +1,499 @@
+// scenes::common - what the showcase's scenes are built with: the renderer's meshes and materials by name, loaded
+// or made once (Library); glTF models, texture sets and static batches (Models, Recipe, Batches); props and
+// characters; environment maps; and the camera's preset views.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import std::fs;
+import std::thread;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::renderer;
+import flame::gltf;
+import flame::environment;
+
+const ASSETS = "../Showcase/Assets/";
+const DOWNLOADS = "assets/";        // Poly Haven's models and textures, as `nsc fetch.ns --run` fetches them
+
+// ---- loading
+
+// The renderer's meshes and materials by name: each is loaded or made once, however many things use it.
+struct Library
+{
+    var meshNames: List<String>;
+    var meshIds: List<int64>;
+    var materialNames: List<String>;
+    var materialIds: List<int64>;
+
+    // Models/<model>.fl3d
+    def mesh(r: Renderer&, model: const String&) -> Result<int64>
+    {
+        for (i in Range(meshNames.len())) { if (meshNames[i] == model) { return meshIds[i]; } }
+        let id = attempt r.addMesh(attempt loadMesh(ASSETS + "Models/" + model + ".fl3d"));
+        meshNames.append(model);
+        meshIds.append(id);
+        return id;
+    }
+
+    // The material called `name`, made from `surface` (`size` texels square) the first time it's asked for.
+    def material(r: Renderer&, name: const String&, surface: const Surface&, size: int64 = 256L) -> Result<int64>
+    {
+        for (i in Range(materialNames.len())) { if (materialNames[i] == name) { return materialIds[i]; } }
+        let id = attempt r.addMaterial(makeSurface(surface, size));
+        materialNames.append(name);
+        materialIds.append(id);
+        return id;
+    }
+
+    // The stand-in for a level's material of that name (flame::materials' surfaceOf).
+    def named(r: Renderer&, name: const String&) -> Result<int64> { return material(r, name, surfaceOf(name)); }
+}
+
+// ---- downloaded models, texture sets, and static batches
+
+// glTF models by name (DOWNLOADS/<name>/<name>.gltf), each read once.
+struct Models
+{
+    var names: List<String>;
+    var models: List<GltfModel>;
+
+    // Its index in `models`.
+    def load(name: const String&) -> Result<int64>
+    {
+        for (i in Range(names.len())) { if (names[i] == name) { return i; } }
+        let path = DOWNLOADS + name + "/" + name + ".gltf";
+        if (!fs::exists(path)) { return Error("a model isn't there: run `nsc fetch.ns --run` first, to download them"); }
+        models.append(attempt loadGltf(path));
+        names.append(name);
+        return names.len() - 1L;
+    }
+}
+
+// Where a model's part called `node` reaches, from its node's origin.
+def nodeBounds(models: Models&, name: const String&, node: const String&) -> Result<AABB>
+{
+    let m = attempt models.load(name);
+    var box: AABB;
+    for (i in models.models[m].named(node))
+    {
+        let p = models.models[m].parts[i];
+        box.enclose(p.mesh.bounds.lo - p.origin);
+        box.enclose(p.mesh.bounds.hi - p.origin);
+    }
+    if (box.isEmpty())
+    {
+        eprint(f"flame: no part called '{node}' in {name}");
+        return Error("a model has no part of that name");
+    }
+    return box;
+}
+
+// At `position`, turned `yaw` about the vertical, `scale` times its size.
+def placed(position: Vec3, yaw: float32, scale: float32 = 1.0f) -> Mat4
+{
+    return Mat4::trs(position, Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw), Vec3{scale, scale, scale});
+}
+
+// How one of a scene's materials is made: from a glTF model's material or from a texture set (DOWNLOADS/<set>/
+// <set>_{diff,nor_gl,arm,disp}_<size>.jpg), changed perhaps to glow all over (lit windows, bulbs) or to look wet;
+// or made in code beforehand (`made`: lettered signs). Materials with the same key are the same material.
+struct Recipe
+{
+    var key: String;
+    var source: MaterialSource;           // when `set` is ""
+    var set: String;
+    var size: String = "2k";
+    var parallax: float32;
+    var uvScale: float32 = 1.0f;
+    var glow: Vec3;                       // an emission over the whole surface, in linear color (0: none)
+    var glowStrength: float32;
+    var wet: float32;                     // 0 dry to 1 soaked: darker, smoother, with water in the hollows
+    var wetBelow: float32;                // a shore's waterline: wet below it, in world height (when wetBand > 0)
+    var wetBand: float32;                 // and how far the wet fades out above and below it
+    var variation: float32;               // how much the texture is varied at larger scales (ground: against repeats)
+    var rougher: float32;                 // at least this rough all over (0: as it comes): glazed tiles seen from afar
+    var reach: float32;                   // how far off what's made with it is drawn, at most (0: however far)
+    var made: bool;                       // `image` is the material, as it is
+    var image: MaterialImage;
+}
+
+// A material made in code.
+def madeRecipe(key: const String&, image: MaterialImage) -> Recipe
+{
+    return Recipe{key: key.copy(), made: true, image: image};
+}
+
+def cook(recipe: const Recipe&) -> Result<MaterialImage>
+{
+    var image: MaterialImage;
+    if (recipe.made) { image = recipe.image; }
+    else if (recipe.set.len() > 0L)
+    {
+        image = attempt loadTextureSet(setFile(recipe, "diff"), setFile(recipe, "nor_gl"), setFile(recipe, "arm"),
+                                       setFile(recipe, "disp"), recipe.parallax, recipe.uvScale);
+    }
+    else
+    {
+        image = attempt loadMaterial(recipe.source);
+        image.uvScale = recipe.uvScale;
+    }
+    if (recipe.glowStrength > 0.0f && !recipe.made)
+    {
+        if (recipe.set.len() == 0L && recipe.source.blend && recipe.source.color.len() > 0L)
+        {
+            // glass lit from behind: its own image (undarkened, see loadMaterial) in the light's color
+            image.emissive = attempt readMap(recipe.source.color);
+            tint(image.emissive, recipe.glow);
+        }
+        else { image.emissive = Map::filled(srgbByte(recipe.glow.x), srgbByte(recipe.glow.y), srgbByte(recipe.glow.z), 255 as uint8); }
+        image.emission = recipe.glowStrength;
+    }
+    if (recipe.rougher > 0.0f)
+    {
+        let least = byte(recipe.rougher);
+        for (i in Range(image.detail.width * image.detail.height))
+        {
+            if (image.detail.texels[i * 4L + 1L] < least) { image.detail.texels[i * 4L + 1L] = least; }
+        }
+    }
+    if (recipe.wet > 0.0f) { soak(image, recipe.wet); }
+    image.wetBelow = recipe.wetBelow;
+    image.wetBand = recipe.wetBand;
+    image.variation = recipe.variation;
+    return image;
+}
+
+def setFile(recipe: const Recipe&, map: const String&) -> String
+{
+    return DOWNLOADS + recipe.set + "/" + recipe.set + "_" + map + "_" + recipe.size + ".jpg";
+}
+
+// Wets a material: darker where it's rough, glossier all over, and pooled in its hollows (low in the height map,
+// the detail map's R): there the water is smooth and flat, and fills the hollow to its brim for parallax.
+def soak(image: MaterialImage&, wet: float32)
+{
+    let d = image.detail.width * image.detail.height;
+    let sameSize = image.albedo.width == image.detail.width && image.albedo.height == image.detail.height &&
+                   image.normal.width == image.detail.width && image.normal.height == image.detail.height;
+    for (i in Range(d))
+    {
+        let at = i * 4L;
+        let height = image.detail.texels[at] as float32 / 255.0f;
+        let pooled = clampf((0.42f - height) / 0.18f, 0.0f, 1.0f) * wet;
+        let rough = image.detail.texels[at + 1L] as float32 / 255.0f;
+        let wetRough = rough * (1.0f - 0.55f * wet) * (1.0f - 0.9f * pooled);
+        image.detail.texels[at + 1L] = (clampf(wetRough, 0.03f, 1.0f) * 255.0f + 0.5f) as uint8;
+        if (pooled > 0.0f) { image.detail.texels[at] = ((maxf(height, 0.42f) * pooled + height * (1.0f - pooled)) * 255.0f) as uint8; }
+        if (!sameSize) { continue; }
+        let darker = 1.0f - 0.35f * wet * rough - 0.15f * pooled;
+        for (c in Range(3L))
+        {
+            image.albedo.texels[at + c] = (image.albedo.texels[at + c] as float32 * darker) as uint8;
+        }
+        // water lies flat: the normal map toward straight out
+        for (c in Range(2L))
+        {
+            let n = image.normal.texels[at + c] as float32;
+            image.normal.texels[at + c] = (n + (128.0f - n) * pooled + 0.5f) as uint8;
+        }
+    }
+}
+
+// A glTF model's part drawn on its own, where `at` puts the model: its mesh is the renderer's once, however many
+// times it is placed.
+struct Instance
+{
+    var recipe: int64;                    // in Batches.recipes
+    var model: int64;                     // in Models.models
+    var part: int64;
+    var at: Transform;
+    var castsShadows: bool;
+}
+
+// What is drawn with one recipe in one chunk of the scene, merged into one mesh.
+struct Piece
+{
+    var recipe: int64;
+    var chunk: int64;
+    var mesh: MeshData;
+}
+
+// Which chunk of a scene a point is in, for Batches.add: squares `size` meters across.
+def chunkOf(p: Vec3, size: float32 = 64.0f) -> int64
+{
+    return (floorf(p.x / size) as int64 + 1000L) * 4096L + floorf(p.z / size) as int64 + 1000L;
+}
+
+// A scene's static geometry, merged by material (static batching): what's drawn with each recipe, placed in the
+// scene, becomes one mesh and one prop per chunk of the scene it's in (the whole scene is one chunk unless the
+// pieces say otherwise), however many pieces it was made of. Big meshes placed more than once are instances
+// instead: one mesh, a prop for each place. The renderer skips props out of view one by one.
+struct Batches
+{
+    var recipes: List<Recipe>;
+    var shadows: List<bool>;              // per recipe
+    var pieces: List<Piece>;
+    var instances: List<Instance>;
+    var layered: List<(int64, int64, int64)>;   // a layered ground's recipe, and its second and third layers'
+
+    // The slot of the recipe with that key, added if it is new.
+    def slotOf(recipe: const Recipe&, castsShadows: bool) -> int64
+    {
+        for (i in Range(recipes.len())) { if (recipes[i].key == recipe.key) { return i; } }
+        recipes.append(recipe);
+        shadows.append(castsShadows);
+        return recipes.len() - 1L;
+    }
+
+    def add(recipe: const Recipe&, mesh: const MeshData&, at: const Mat4&, castsShadows: bool = true, chunk: int64 = 0L)
+    {
+        let slot = slotOf(recipe, castsShadows);
+        var found = -1L;
+        for (i in Range(pieces.len())) { if (pieces[i].recipe == slot && pieces[i].chunk == chunk) { found = i; break; } }
+        if (found < 0L)
+        {
+            pieces.append(Piece{slot, chunk, MeshData{}});
+            found = pieces.len() - 1L;
+        }
+        appendMesh(pieces[found].mesh, mesh, at);
+    }
+
+    // Makes `recipe` ground in three layers (Renderer.layer): itself, then `second` and `third`, by weights its
+    // meshes carry in their uvs.
+    def layer(recipe: const Recipe&, second: const Recipe&, third: const Recipe&)
+    {
+        layered.append((slotOf(recipe, true), slotOf(second, true), slotOf(third, true)));
+    }
+
+    def instance(recipe: const Recipe&, model: int64, part: int64, at: Transform, castsShadows: bool = true)
+    {
+        instances.append(Instance{slotOf(recipe, castsShadows), model, part, at, castsShadows});
+    }
+
+    def triangles(models: const Models&) -> int64
+    {
+        var n = 0L;
+        for (p in pieces) { n += p.mesh.indices.len() / 3L; }
+        for (i in instances) { n += models.models[i.model].parts[i.part].mesh.indices.len() / 3L; }
+        return n;
+    }
+
+    // Mesh i of those spawn uploads: the pieces', then those of the instanced `parts` (model, part).
+    def meshAt(i: int64, parts: const List<(int64, int64)>&, models: const Models&) -> MeshData*
+    {
+        if (i < pieces.len()) { return &pieces[i].mesh; }
+        let (m, p) = parts[i - pieces.len()];
+        return &models.models[m].parts[p].mesh;
+    }
+
+    // Makes the materials (their images read on every core), then the meshes, and a prop for each.
+    def spawn(scene: Scene&, r: Renderer&, models: const Models&) -> Result<void>
+    {
+        let n = recipes.len();
+        var images = List<MaterialImage>::filled(MaterialImage{}, n);
+        var failures = List<String>::filled(String(""), n);
+        var pool = ThreadPool(0);
+        pool.grain = 1;
+        parallel(pool) for (i in Range(n))
+        {
+            match cook(recipes[i])
+            {
+                ok image => { images[i] = image; },
+                error e => { failures[i] = String(e.message); },
+            }
+        }
+        var materials = List<int64>::filled(-1L, n);
+        for (i in Range(n))
+        {
+            if (failures[i].len() > 0L)
+            {
+                eprint(f"flame: the material '{recipes[i].key}': {failures[i]}");
+                return Error("a material's images couldn't be read");
+            }
+            materials[i] = attempt r.addMaterial(images[i]);
+        }
+        for (ground, second, third in layered) { r.layer(materials[ground], materials[second], materials[third]); }
+        // each instanced part's mesh once, after the pieces'; first, their coarser versions (for the shadows and the
+        // view far off), on every core: each mesh's charts, then each mesh on each cell, the biggest meshes first
+        // (none of what is cut out: averaged, its uvs would no longer say where it is)
+        var parts: List<(int64, int64)>;
+        var cutout: List<bool>;         // per mesh: the pieces', then the parts'
+        for (i in Range(pieces.len())) { cutout.append(images[pieces[i].recipe].cutout); }
+        for (inst in instances)
+        {
+            if (parts.contains((inst.model, inst.part))) { continue; }
+            parts.append((inst.model, inst.part));
+            cutout.append(images[inst.recipe].cutout);
+        }
+        let total = pieces.len() + parts.len();
+        var charts: List<List<int64>>;
+        for (i in Range(total)) { charts.append(List<int64>()); }
+        parallel(pool) for (i in Range(total))
+        {
+            let mesh = meshAt(i, parts, models);
+            if (!cutout[i] && worthCoarsening(*mesh)) { charts[i] = chartsOf(*mesh); }
+        }
+        let cells = coarserCells();
+        let k = cells.len();
+        var made: List<Coarser>;
+        for (j in Range(total * k)) { made.append(Coarser{cells[j % k], MeshData{}}); }
+        parallel(pool) for (j in Range(total * k))
+        {
+            let i = total - 1L - j / k;
+            if (charts[i].len() > 0L) { made[j].mesh = clustered(*meshAt(i, parts, models), cells[j % k], charts[i]); }
+        }
+        var levels: List<List<Coarser>>;
+        for (i in Range(total))
+        {
+            var mine: List<Coarser>;
+            for (c in Range(k)) { mine.append(take(made[(total - 1L - i) * k + c])); }
+            levels.append(keptOf(*meshAt(i, parts, models), take(mine)));
+        }
+        for (i in Range(pieces.len()))
+        {
+            if (pieces[i].mesh.indices.len() == 0L) { continue; }
+            let mesh = attempt r.addMesh(pieces[i].mesh, levels[i]);
+            let slot = pieces[i].recipe;
+            scene.world.spawn(Prop{Name{recipes[slot].key.copy()}, Transform{}, Model{mesh, materials[slot], shadows[slot], recipes[slot].reach}});
+        }
+        var uploaded: List<int64>;      // per part, the renderer's mesh
+        for (k in Range(parts.len()))
+        {
+            let (m, p) = parts[k];
+            uploaded.append(attempt r.addMesh(models.models[m].parts[p].mesh, levels[pieces.len() + k]));
+        }
+        for (inst in instances)
+        {
+            let mesh = uploaded[parts.indexOf((inst.model, inst.part)).valueOr(0L)];
+            scene.world.spawn(Prop{Name{recipes[inst.recipe].key.copy()}, inst.at,
+                                   Model{mesh, materials[inst.recipe], inst.castsShadows, recipes[inst.recipe].reach}});
+        }
+        return;
+    }
+}
+
+// A flat rectangle on `mesh`: from `corner`, `width` along `u` and `height` along `v` (unit vectors at right angles;
+// it faces cross(u, v)), textured by where it is, a repeat of the texture every `tile`. (u runs across the image
+// and v down it, so a floor's u is +x and its v -z.)
+def addFace(mesh: MeshData&, corner: Vec3, u: Vec3, v: Vec3, width: float32, height: float32, tile: float32)
+{
+    let base = mesh.vertices.len() as uint32;
+    let normal = normalize(cross(u, v));
+    for (k in Range(4L))
+    {
+        let p = corner + u * (k == 1L || k == 2L ? width : 0.0f) + v * (k >= 2L ? height : 0.0f);
+        mesh.vertices.append(StaticVertex{p, normal, u, v, Vec2{dot(p, u) / tile, dot(p, v) / tile}});
+        mesh.bounds.enclose(p);
+    }
+    for (i in [0u, 1u, 2u, 0u, 2u, 3u]) { mesh.indices.append(base + i); }
+}
+
+// A slab from `lo` to `hi` (axis-aligned): its top and four sides.
+def addSlab(mesh: MeshData&, lo: Vec3, hi: Vec3, tile: float32)
+{
+    let size = hi - lo;
+    let x = Vec3{1.0f, 0.0f, 0.0f};
+    let y = Vec3{0.0f, 1.0f, 0.0f};
+    let z = Vec3{0.0f, 0.0f, 1.0f};
+    addFace(mesh, Vec3{lo.x, hi.y, hi.z}, x, -z, size.x, size.z, tile);                   // top
+    addFace(mesh, Vec3{lo.x, hi.y, lo.z}, x, -y, size.x, size.y, tile);                   // -z
+    addFace(mesh, Vec3{hi.x, hi.y, hi.z}, -x, -y, size.x, size.y, tile);                  // +z
+    addFace(mesh, Vec3{lo.x, hi.y, hi.z}, -z, -y, size.z, size.y, tile);                  // -x
+    addFace(mesh, Vec3{hi.x, hi.y, lo.z}, z, -y, size.z, size.y, tile);                   // +x
+}
+
+def addProp(scene: Scene&, r: Renderer&, lib: Library&, model: const String&, material: int64, at: Transform,
+            spin: float32 = 0.0f, shadows: bool = true, dissolve: int64 = -1L) -> Result<void>
+{
+    let mesh = attempt lib.mesh(r, model);
+    let m = Model{mesh, material, shadows, dissolve: dissolve};
+    if (spin != 0.0f) { scene.world.spawn(Turntable{Name{model}, at, m, Spin{Vec3{0.0f, 1.0f, 0.0f}, spin}}); }
+    else { scene.world.spawn(Prop{Name{model}, at, m}); }
+    return;
+}
+
+// Lights the scene from Poly Haven's HDR panorama `name` (assets/<name>/<name>_4k.hdr, which `nsc fetch.ns --run
+// skies` downloads), which is its sky too, turned right round y by `turn` (radians) and `brightness` times as bright;
+// and puts the sun where the panorama's is (Scene::enterMap; Scene::leaveMap goes back to the time of day). Without
+// the download, the scene keeps the sky's gradient and its time of day, and says so.
+def useEnvironment(scene: Scene&, r: Renderer&, name: const String&, turn: float32 = 0.0f, brightness: float32 = 1.0f)
+    -> Result<void>
+{
+    let path = DOWNLOADS + name + "/" + name + "_4k.hdr";
+    if (!fs::exists(path))
+    {
+        eprint(f"flame: no {path} (`nsc fetch.ns --run skies` downloads it): the sky's gradient lights the scene instead");
+        return;
+    }
+    let panorama = attempt loadHdr(path);
+    attempt r.setEnvironment(panorama);
+    scene.enterMap(brightness, turn, findSun(panorama));
+    return;
+}
+
+// The dissolving helmet's material: the levels' gold, polished nearly to a mirror.
+def helmetGold(r: Renderer&, lib: Library&) -> Result<int64>
+{
+    var gold = surfaceOf("gold");
+    gold.roughness = 0.06f;
+    return lib.material(r, "polished gold", gold);
+}
+
+// A dissolve with Flame's look (blue sparks at the cut, swinging once every 2 pi seconds), its noise a material of
+// its own; its index in scene.dissolves, for Model.dissolve.
+def addDissolve(scene: Scene&, r: Renderer&) -> Result<int64>
+{
+    let noise = attempt r.addMaterial(dissolveNoise());
+    return scene.addDissolve(Dissolve{noise: noise});
+}
+
+// A rigged model playing an animation (model.fl3d, and clip.fl3d.anim: its own unless another rig's is named),
+// from `phase` seconds in.
+def addCharacter(scene: Scene&, r: Renderer&, model: const String&, material: int64, at: Transform,
+                 speed: float32 = 1.0f, phase: float32 = 0.0f, clipOf: const String& = "") -> Result<void>
+{
+    let path = ASSETS + "Models/" + model + ".fl3d";
+    let mesh = attempt r.addRiggedMesh(attempt loadRiggedMesh(path));
+    var animator = Animator{speed: speed};
+    let clipPath = clipOf.len() > 0L ? ASSETS + "Models/" + clipOf + ".fl3d.anim" : path + ".anim";
+    let clip = attempt loadAnimation(clipPath);
+    let name = clip.name;
+    animator.add(clip);
+    animator.play(name);
+    animator.step(phase);
+    let id = scene.addAnimator(animator);
+    scene.world.spawn(Character{Name{model}, at, RiggedModel{mesh, material, id}});
+    return;
+}
+
+def scaled(position: Vec3, yaw: float32, scale: float32) -> Transform
+{
+    return Transform{position, Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw), Vec3{scale, scale, scale}};
+}
+
+def boxAt(center: Vec3, size: Vec3, yaw: float32 = 0.0f) -> Transform
+{
+    // (cube.fl3d is 2 across)
+    return Transform{center, Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw), size * 0.5f};
+}
+
+// At `from`, looking at `to` (a spot light's cone points along its forward direction).
+def aim(from: Vec3, to: Vec3) -> Transform
+{
+    let d = normalize(to - from);
+    return Transform{from, lookDirection(atan2f(d.x, d.z), asinf(d.y))};
+}
+
+// Where the camera starts, and the --view presets: position, yaw and pitch, and how wide it sees (fovY, radians).
+struct View { var eye: Vec3; var yaw: float32; var pitch: float32; var fov: float32 = 1.2f; }
+
+def player(scene: Scene&, view: View, far: float32, speed: float32)
+{
+    scene.world.spawn(Player{Name{"player"}, Transform{view.eye, lookDirection(view.yaw, view.pitch)}, Camera{view.fov, 0.1f, far},
+                             FlyController{view.yaw, view.pitch, speed}});
+}
