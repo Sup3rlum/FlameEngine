@@ -3,12 +3,104 @@ Flame is an open source game engine that I wrote my self as a way to improve kno
 
 ## Images
 
-Screenshots from various scenes and editors:
+The helmet dissolving, in Flame:
 
-<img src="https://media.discordapp.net/attachments/761699926211952700/967389605848551504/Screenshot_3.png?width=1833&height=909" width="900" height="500">
-<img src="https://github.com/Sup3rlum/FlameEngine/blob/master/Showcase/helm_dissolve.gif?raw=true" width="900" height="490">
-<img src="https://cdn.discordapp.com/attachments/761699926211952700/913991686689005668/Screenshot_29.png" width="900" height="492">
-<img src="https://cdn.discordapp.com/attachments/649214971590213653/904501793885679656/Screenshot_2.png" width="900" height="502">
+<img src="https://github.com/Sup3rlum/FlameEngine/blob/30866b2bd97a95a2af32a1ddaf937f0875d172d2/Showcase/helm_dissolve.gif?raw=true" width="900" height="490">
+
+## Flame on NightSummit
+
+[`NightSummit/`](NightSummit) rewrites Flame's main parts in [NightSummit](https://github.com/Sup3rlum/ProjectNightSummit),
+on Vulkan 1.3: the math, the asset formats, the ECS scene, skeletal animation and the deferred PBR renderer. It
+reads Flame's own levels and models, and glTF, and its showcase has five scenes. [Its README](NightSummit/README.md)
+says how to build and run it. Everything below is rendered by it, with `./showcase --png`; the pairs are rendered
+with and without one feature (`--off`).
+
+### Scenes
+
+<table>
+<tr>
+<td><img src="NightSummit/docs/alley.jpg" width="440"><br><sub><b>The alley</b> at 16:48, built from Poly Haven's building kits and props</sub></td>
+<td><img src="NightSummit/docs/night.jpg" width="440"><br><sub>The alley at night, lit by its lamps and windows</sub></td>
+</tr>
+<tr>
+<td><img src="NightSummit/docs/seoul.jpg" width="440"><br><sub><b>Seoul</b>: a back lane at night after rain, with people walking it</sub></td>
+<td><img src="NightSummit/docs/signs.jpg" width="440"><br><sub>Seoul's signs, lettered in real Korean; each is a rectangle light</sub></td>
+</tr>
+<tr>
+<td><img src="NightSummit/docs/cove.jpg" width="440"><br><sub><b>The cove</b>: photoscanned cliffs, a fort and ships at anchor, about 39 million triangles</sub></td>
+<td><img src="NightSummit/docs/bay.jpg" width="440"><br><sub>The cove from above: the beach, the pier, and the fort on its headland</sub></td>
+</tr>
+<tr>
+<td><img src="NightSummit/docs/lanterns.jpg" width="440"><br><sub>The cove's pier at dusk, lit by lanterns</sub></td>
+<td><img src="NightSummit/docs/spheres.jpg" width="440"><br><sub><b>The castle</b>: gold and red plastic, from mirror smooth to fully rough, on polished marble</sub></td>
+</tr>
+<tr>
+<td><img src="NightSummit/docs/dusk.jpg" width="440"><br><sub>The castle's courtyard at dusk: two cars in flake paint, and Flame's characters</sub></td>
+<td><img src="NightSummit/docs/atrium.jpg" width="440"><br><sub><b>Sponza</b>, Flame's own showcase scene</sub></td>
+</tr>
+</table>
+
+### Rendering
+
+<table>
+<tr><th>Off</th><th>On</th></tr>
+<tr><td colspan="2"><b>Cascaded variance shadow maps.</b> The sun's four cascades, each fitted to a sphere round its slice of the view and moved in whole texels, so they don't shimmer as the camera moves.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/shadows-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/shadows-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Ambient occlusion.</b> SSAO from depth and normals, blurred, in place of HBAO+: corners and contacts darken.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/occlusion-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/occlusion-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Screen-space reflections.</b> The mirror ray is marched through the depth buffer, and what it meets replaces the sky the ambient light assumed. Flame has them but leaves them off.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/reflections-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/reflections-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Reflections in puddles.</b> Seoul's asphalt is wet after rain. With screen-space reflections its puddles mirror the lit shopfronts and signs; without them, they hold only the sky's light.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/puddles-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/puddles-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Parallax occlusion mapping.</b> Materials with relief march their height maps along the view ray: the courtyard's cobbles and the pattern blocks.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/parallax-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/parallax-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Rectangle lights.</b> Lit signs are rectangles, integrated over linearly transformed cosines (Heitz et al. 2016), with the table fitted in the port.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/rectangles-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/rectangles-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Bloom.</b> Bright light spreads into what is round it: six levels down and back up, the first averaged by brightness.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/bloom-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/bloom-on.jpg" width="440"></td>
+</tr>
+</table>
+
+### Time of day
+
+The sun moves and colors the sky through dusk into night (hold T and G in the showcase).
+
+<table>
+<tr>
+<td><img src="NightSummit/docs/gallery/hour-1648.jpg" width="290"><br><sub>16:48</sub></td>
+<td><img src="NightSummit/docs/gallery/hour-1824.jpg" width="290"><br><sub>18:24</sub></td>
+<td><img src="NightSummit/docs/gallery/hour-2100.jpg" width="290"><br><sub>21:00</sub></td>
+</tr>
+</table>
+
+### Skeletal animation
+
+<table>
+<tr>
+<td><img src="NightSummit/docs/gallery/characters-castle.jpg" width="440"><br><sub>Flame's own rigged models (<code>.fl3d</code>), played by their <code>.anim</code> clips</sub></td>
+<td><img src="NightSummit/docs/gallery/characters-seoul.jpg" width="440"><br><sub>Rigged glTF characters walking routes, at the pace that keeps their feet planted</sub></td>
+</tr>
+</table>
 
 ## Features
 
@@ -39,8 +131,6 @@ Flame uses NVIDIA's PhysX API to simulate a physical environment. Currently only
 ### Assets
 
 Flame currently uses its own asset system and formats for models, materials and shaders. FlameEncoder is used for composing material, environment and effect graphs using nodes. There is also a Blender plugin that I have made which exports geometry directly into Flame's native model format FL3D.
-
-<img src="https://cdn.discordapp.com/attachments/761699926211952700/956147912646201354/unknown.png" width="900" height="450">
 
 
 ### Editor
