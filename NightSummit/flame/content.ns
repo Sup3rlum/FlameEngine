@@ -1,0 +1,761 @@
+// flame::content - reading Flame's asset files (Core/Engine/ContentSystem): models (.fl3d), animations (.fl3d.anim)
+// and levels (.flen), as the Blender exporter and FlameEncoder write them.
+//
+// Every file starts with a 24-byte header: a 4-character signature (FL3D, FLAN, FLEN), 4 version bytes and a
+// 16-byte checksum (FAssetManager::Load). After it, a model is
+//   uint64 vertexCount, uint64 vertexSize, uint64 indexCount, the vertices, then uint32 indices;
+// a rigged model (vertexSize 88) goes on with its skeleton:
+//   uint32 jointCount, uint32 rootJoint, then per joint: uint32 id, a string (uint32 length, bytes), its bind
+//   matrix (16 float32, column-major, in model space), uint32 childCount and the children's indices.
+// Joints are numbered by their order in the file, which is how vertices and keyframes refer to them.
+// An animation is a string (its name), float32 length, uint32 keyframeCount, then per keyframe: float32 time,
+// uint32 jointCount and a matrix per joint (its pose relative to its parent joint). Times are Blender frames.
+// A level is uint32 materialCount, the materials' file names, uint32 brushCount, then per brush: uint32 material,
+// uint32 (padding), uint64 vertexCount, uint64 vertexSize, uint64 indexCount, the vertices and the indices.
+
+import std::io;
+import std::string;
+import std::collections;
+import flame::math;
+
+extern def memcpy(dst: void*, src: void*, n: uint64) -> void*;
+
+// The layouts of FVertex_StaticLit and FVertex_SkinnedLit (VertexComponent.h).
+struct StaticVertex
+{
+    var position: Vec3;
+    var normal: Vec3;
+    var tangent: Vec3;
+    var bitangent: Vec3;
+    var uv: Vec2;
+}
+
+struct SkinnedVertex
+{
+    var position: Vec3;
+    var normal: Vec3;
+    var tangent: Vec3;
+    var bitangent: Vec3;
+    var uv: Vec2;
+    var joints: int32[4];
+    var weights: float32[4];
+}
+
+struct MeshData
+{
+    var vertices: List<StaticVertex>;
+    var indices: List<uint32>;
+    var bounds: AABB;
+}
+
+struct JointData
+{
+    var name: String;
+    var bind: Mat4;               // the joint's place in model space, in the bind pose
+    var children: List<uint32>;
+}
+
+struct RiggedMeshData
+{
+    var vertices: List<SkinnedVertex>;
+    var indices: List<uint32>;
+    var bounds: AABB;
+    var joints: List<JointData>;
+    var root: uint32;
+}
+
+struct KeyFrame
+{
+    var time: float32;
+    var pose: List<Transform>;    // per joint, relative to its parent (decomposed as FTransform(FMatrix4) does)
+}
+
+struct AnimationData
+{
+    var name: String;
+    var length: float32;
+    var frames: List<KeyFrame>;
+}
+
+struct Brush
+{
+    var material: uint32;
+    var mesh: MeshData;
+}
+
+struct LevelData
+{
+    var materials: List<String>;
+    var brushes: List<Brush>;
+    var bounds: AABB;
+}
+
+// Reads little-endian values from a file's bytes, failing (rather than reading past the end) on a short file.
+struct Reader
+{
+    var bytes: String;
+    var at: int64;
+    var path: String;
+
+    def need(n: int64) -> Result<void>
+    {
+        if (at + n > bytes.len())
+        {
+            eprint(f"flame: {path} ends early (at byte {at}, {n} more needed)");
+            return Error("the file ends early");
+        }
+        return;
+    }
+
+    def copyTo(dst: void*, n: int64) -> Result<void>
+    {
+        attempt need(n);
+        memcpy(dst, (bytes.cstr() + at) as void*, n as uint64);
+        at += n;
+        return;
+    }
+
+    def u32() -> Result<uint32> { var v = 0u; attempt copyTo(&v as void*, 4L); return v; }
+    def u64() -> Result<uint64> { var v = 0ul; attempt copyTo(&v as void*, 8L); return v; }
+    def f32() -> Result<float32> { var v = 0.0f; attempt copyTo(&v as void*, 4L); return v; }
+    def mat4() -> Result<Mat4> { var m: Mat4; attempt copyTo(&m.m[0] as void*, 64L); return m; }
+
+    def string() -> Result<String>
+    {
+        let n = attempt u32();
+        attempt need(n as int64);
+        let out = bytes[at:at + n as int64];
+        at += n as int64;
+        return out;
+    }
+
+    // `count` items of T, copied straight from the file.
+    def items<T>(count: int64) -> Result<List<T>>
+    {
+        attempt need(count * sizeof(T));
+        var zero: T;
+        var out = List<T>::filled(zero, count);
+        if (count == 0L) { return out; }
+        memcpy(out.address() as void*, (bytes.cstr() + at) as void*, (count * sizeof(T)) as uint64);
+        at += count * sizeof(T);
+        return out;
+    }
+
+    def done() -> bool { return at == bytes.len(); }
+}
+
+// Opens an asset file and checks its signature, leaving the reader after the header.
+def open(path: const String&, signature: const String&) -> Result<Reader>
+{
+    let bytes = attempt readFile(path) else "reading an asset";
+    var r = Reader{bytes, 0L, path};
+    attempt r.need(24L);
+    let found = bytes[0:4];
+    if (found != signature)
+    {
+        eprint(f"flame: {path}: expected a {signature} file, found '{found}'");
+        return Error("not the kind of asset expected");
+    }
+    r.at = 24L;
+    return r;
+}
+
+def geometryHeader(r: Reader&, expectedSize: int64) -> Result<(int64, int64)>
+{
+    let vertexCount = attempt r.u64();
+    let vertexSize = attempt r.u64();
+    let indexCount = attempt r.u64();
+    if (vertexSize as int64 != expectedSize)
+    {
+        eprint(f"flame: {r.path}: vertices are {vertexSize} bytes, but this reads {expectedSize}-byte ones");
+        return Error("vertices of another layout");
+    }
+    return (vertexCount as int64, indexCount as int64);
+}
+
+def boundsOf<V>(vertices: const List<V>&, position: def(const V&) -> Vec3) -> AABB
+{
+    var box: AABB;
+    for (v in vertices) { box.enclose(position(v)); }
+    return box;
+}
+
+def checkIndices(path: const String&, indices: const List<uint32>&, vertexCount: int64) -> Result<void>
+{
+    for (i in indices)
+    {
+        if (i as int64 >= vertexCount)
+        {
+            eprint(f"flame: {path}: an index ({i}) past the {vertexCount} vertices");
+            return Error("an index past the vertices");
+        }
+    }
+    return;
+}
+
+// Turns each vertex's bitangent to point along +v, where its triangles' uvs say +v goes. The engine's normal maps
+// (made by flame::materials, read by flame::gltf) have +y along +v, as the levels' bitangents are; the models' were
+// exported pointing the other way (along -v), which turned their bumps over, top to bottom. Only its sign matters to
+// the G-buffer shader, which makes the bitangent across the normal and tangent itself.
+def alongV<V>(vertices: List<V>&, indices: const List<uint32>&)
+{
+    var dv = List<Vec3>::filled(Vec3{}, vertices.len());
+    for (var t = 0L; t + 2L < indices.len(); t += 3L)
+    {
+        let a = indices[t] as int64;
+        let b = indices[t + 1L] as int64;
+        let c = indices[t + 2L] as int64;
+        let d1 = vertices[b].uv - vertices[a].uv;
+        let d2 = vertices[c].uv - vertices[a].uv;
+        let det = d1.x * d2.y - d2.x * d1.y;
+        if (absf(det) < 1e-12f) { continue; }
+        let e1 = vertices[b].position - vertices[a].position;
+        let e2 = vertices[c].position - vertices[a].position;
+        let along = (e2 * d1.x - e1 * d2.x) * (1.0f / det);
+        let len = length(along);
+        if (len < 1e-12f) { continue; }
+        for (k in [a, b, c]) { dv[k] = dv[k] + along / len; }
+    }
+    for (i in Range(vertices.len()))
+    {
+        if (dot(vertices[i].bitangent, dv[i]) < 0.0f) { vertices[i].bitangent = -vertices[i].bitangent; }
+    }
+}
+
+// Appends `part`, placed by `m`, to `into`, so that they draw as one mesh (static batching: a building of a few
+// hundred pieces as a mesh per material). A mirroring `m` turns each triangle's corners round, to keep its front.
+def appendMesh(into: MeshData&, part: const MeshData&, m: const Mat4&)
+{
+    let base = into.vertices.len() as uint32;
+    let normals = m.inverse().transposed();
+    let direction = (d: Vec3, by: const Mat4&) => {
+        let t = by.transformDir(d);
+        return dot(t, t) > 0.0f ? normalize(t) : t;
+    };
+    for (v in part.vertices)
+    {
+        var w = v;
+        w.position = m.transformPoint(v.position);
+        w.normal = direction(v.normal, normals);
+        w.tangent = direction(v.tangent, m);
+        w.bitangent = direction(v.bitangent, m);
+        into.bounds.enclose(w.position);
+        into.vertices.append(w);
+    }
+    let x = xyz(m.column(0L));
+    let y = xyz(m.column(1L));
+    let z = xyz(m.column(2L));
+    let mirrors = dot(cross(x, y), z) < 0.0f;
+    for (var t = 0L; t + 2L < part.indices.len(); t += 3L)
+    {
+        into.indices.append(base + part.indices[t]);
+        into.indices.append(base + part.indices[mirrors ? t + 2L : t + 1L]);
+        into.indices.append(base + part.indices[mirrors ? t + 1L : t + 2L]);
+    }
+}
+
+// `d` made a unit long, or `fallback` if it has no length.
+def unitOr(d: Vec3, fallback: Vec3) -> Vec3 { return dot(d, d) > 0.0f ? normalize(d) : fallback; }
+
+// The root of i's set, in a union-find forest (halving the paths it walks).
+def rootOf(parent: List<int64>&, i: int64) -> int64
+{
+    var r = i;
+    while (parent[r] != r)
+    {
+        parent[r] = parent[parent[r]];
+        r = parent[r];
+    }
+    return r;
+}
+
+// Which piece of the mesh each vertex is in, counting vertices as joined when a triangle joins them: a piece is a
+// chart of its texture (a seam's vertices are as many as the charts that meet there), or a part apart from the rest.
+def chartsOf(mesh: const MeshData&) -> List<int64>
+{
+    var parent: List<int64>;
+    for (i in Range(mesh.vertices.len())) { parent.append(i); }
+    for (var t = 0L; t + 2L < mesh.indices.len(); t += 3L)
+    {
+        let a = rootOf(parent, mesh.indices[t] as int64);
+        for (k in [t + 1L, t + 2L])
+        {
+            let b = rootOf(parent, mesh.indices[k] as int64);
+            if (b != a) { parent[b] = a; }
+        }
+    }
+    for (i in Range(parent.len())) { parent[i] = rootOf(parent, i); }
+    return parent;
+}
+
+// Which way a normal faces most: 0 to 5 for +x, -x, +y, -y, +z, -z.
+def facing(n: Vec3) -> int64
+{
+    let a = Vec3{absf(n.x), absf(n.y), absf(n.z)};
+    if (a.x >= a.y && a.x >= a.z) { return n.x >= 0.0f ? 0L : 1L; }
+    if (a.y >= a.z) { return n.y >= 0.0f ? 2L : 3L; }
+    return n.z >= 0.0f ? 4L : 5L;
+}
+
+// The mesh with its vertices merged on a grid of `cell`-sized cubes (in its own units), each `chart` (chartsOf) on
+// its own, and the sides facing each way (facing) on their own: in a cube, those vertices become one, at the average
+// place of all the cube's vertices (so the charts and sides still meet), with their own average uv, normal and
+// tangents (so the two sides of a wall thinner than a cell don't share a part of the texture or a normal); the triangles that are left with two corners
+// in a cube go, as do repeats of a triangle. This is vertex clustering (Rossignac and Borrel), kept from smearing the
+// texture over its seams: crude, but within a cell of the mesh everywhere, which is all that a shadow map with texels
+// as big as the cells, or a view with pixels as big, can tell. (Triangles may turn over where the mesh is thinner
+// than a cell.)
+def clustered(mesh: const MeshData&, cell: float32, chart: const List<int64>&) -> MeshData
+{
+    let n = mesh.vertices.len();
+    var cells: HashMap<int64, int64>;
+    var cellOf = List<int64>::filled(0L, n);
+    var sums: List<Vec3>;
+    var counts: List<float32>;
+    let lo = mesh.bounds.lo;
+    for (i in Range(n))
+    {
+        let p = (mesh.vertices[i].position - lo) / cell;
+        let key = ((p.x as int64) << 42) | ((p.y as int64) << 21) | (p.z as int64);
+        let found = cells.lookup(key);
+        if (found != null)
+        {
+            cellOf[i] = *found;
+            sums[*found] = sums[*found] + mesh.vertices[i].position;
+            counts[*found] += 1.0f;
+            continue;
+        }
+        cellOf[i] = sums.len();
+        cells.set(key, sums.len());
+        sums.append(mesh.vertices[i].position);
+        counts.append(1.0f);
+    }
+    var out: MeshData;
+    var clusters: HashMap<int64, int64>;
+    var of = List<int64>::filled(0L, n);
+    var inCell: List<int64>;
+    var weights: List<float32>;
+    for (i in Range(n))
+    {
+        let v = &mesh.vertices[i];
+        let key = (cellOf[i] << 35) | (facing(v.normal) << 32) | chart[i];
+        let found = clusters.lookup(key);
+        if (found != null)
+        {
+            let k = *found;
+            of[i] = k;
+            out.vertices[k].normal = out.vertices[k].normal + v.normal;
+            out.vertices[k].tangent = out.vertices[k].tangent + v.tangent;
+            out.vertices[k].bitangent = out.vertices[k].bitangent + v.bitangent;
+            out.vertices[k].uv = out.vertices[k].uv + v.uv;
+            weights[k] += 1.0f;
+            continue;
+        }
+        of[i] = out.vertices.len();
+        clusters.set(key, out.vertices.len());
+        out.vertices.append(StaticVertex{Vec3{}, v.normal, v.tangent, v.bitangent, v.uv});
+        inCell.append(cellOf[i]);
+        weights.append(1.0f);
+    }
+    for (k in Range(out.vertices.len()))
+    {
+        let w = &out.vertices[k];
+        w.position = sums[inCell[k]] / counts[inCell[k]];
+        w.normal = unitOr(w.normal, Vec3{0.0f, 1.0f, 0.0f});
+        w.tangent = unitOr(w.tangent, Vec3{1.0f, 0.0f, 0.0f});
+        w.bitangent = unitOr(w.bitangent, Vec3{0.0f, 0.0f, 1.0f});
+        w.uv = w.uv * (1.0f / weights[k]);
+        out.bounds.enclose(w.position);
+    }
+    var seen: HashMap<int64, bool>;
+    let wide = out.vertices.len() >= (1L << 21);         // too many to key a triangle by its three: keep repeats
+    for (var t = 0L; t + 2L < mesh.indices.len(); t += 3L)
+    {
+        let a = of[mesh.indices[t] as int64];
+        let b = of[mesh.indices[t + 1L] as int64];
+        let c = of[mesh.indices[t + 2L] as int64];
+        if (a == b || b == c || a == c) { continue; }
+        if (!wide)
+        {
+            let x = a < b ? (a < c ? a : c) : (b < c ? b : c);
+            let z = a > b ? (a > c ? a : c) : (b > c ? b : c);
+            let key = (x << 42) | ((a + b + c - x - z) << 21) | z;
+            if (seen.contains(key)) { continue; }
+            seen.set(key, true);
+        }
+        out.indices.append(a as uint32);
+        out.indices.append(b as uint32);
+        out.indices.append(c as uint32);
+    }
+    return out;
+}
+
+// A coarser version of a mesh, for the shadow passes and the view far off, and the size of the cells it was made on.
+struct Coarser
+{
+    var cell: float32;
+    var mesh: MeshData;
+}
+
+// The cells coarser versions of a mesh are made on, finest first: 2, 4, 8, 16, 32 and 64 cm (taking its units for
+// meters).
+def coarserCells() -> List<float32> { return [0.02f, 0.04f, 0.08f, 0.16f, 0.32f, 0.64f]; }
+
+// Whether a mesh has the triangles for coarser versions of it to be worth making: more than a few thousand.
+def worthCoarsening(mesh: const MeshData&) -> bool { return mesh.indices.len() >= 3L * 8192L; }
+
+// Of `made`, a mesh clustered on each of coarserCells (finest first), those worth keeping: each with at most 60% of
+// the triangles of the one before it (the mesh itself, for the first), and some.
+def keptOf(mesh: const MeshData&, made: List<Coarser>) -> List<Coarser>
+{
+    var out: List<Coarser>;
+    var last = mesh.indices.len();
+    for (i in Range(made.len()))
+    {
+        let n = made[i].mesh.indices.len();
+        if (n == 0L) { break; }
+        if (n * 5L > last * 3L) { continue; }
+        last = n;
+        out.append(take(made[i]));
+    }
+    return out;
+}
+
+// The coarser versions of a mesh worth having, finest first (none if it isn't worthCoarsening). Scenes of many big
+// meshes make them on every core (scenes::common's Batches): chartsOf, clustered and keptOf, a mesh and a cell at a time.
+def coarser(mesh: const MeshData&) -> List<Coarser>
+{
+    var made: List<Coarser>;
+    if (!worthCoarsening(mesh)) { return made; }
+    let charts = chartsOf(mesh);
+    for (cell in coarserCells()) { made.append(Coarser{cell, clustered(mesh, cell, charts)}); }
+    return keptOf(mesh, take(made));
+}
+
+// Whether a .fl3d holds a rigged model (88-byte vertices, a skeleton after them) or a static one.
+def isRigged(path: const String&) -> Result<bool>
+{
+    var r = attempt open(path, "FL3D");
+    r.at += 8L;
+    return (attempt r.u64()) == sizeof(SkinnedVertex) as uint64;
+}
+
+def loadMesh(path: const String&) -> Result<MeshData>
+{
+    var r = attempt open(path, "FL3D");
+    let (vertexCount, indexCount) = attempt geometryHeader(r, sizeof(StaticVertex));
+    var out: MeshData;
+    out.vertices = attempt r.items<StaticVertex>(vertexCount);
+    out.indices = attempt r.items<uint32>(indexCount);
+    attempt checkIndices(path, out.indices, vertexCount);
+    out.bounds = boundsOf<StaticVertex>(out.vertices, (v) => v.position);
+    alongV<StaticVertex>(out.vertices, out.indices);
+    return out;
+}
+
+def loadRiggedMesh(path: const String&) -> Result<RiggedMeshData>
+{
+    var r = attempt open(path, "FL3D");
+    let (vertexCount, indexCount) = attempt geometryHeader(r, sizeof(SkinnedVertex));
+    var out: RiggedMeshData;
+    out.vertices = attempt r.items<SkinnedVertex>(vertexCount);
+    out.indices = attempt r.items<uint32>(indexCount);
+    attempt checkIndices(path, out.indices, vertexCount);
+    out.bounds = boundsOf<SkinnedVertex>(out.vertices, (v) => v.position);
+    alongV<SkinnedVertex>(out.vertices, out.indices);
+
+    let jointCount = attempt r.u32();
+    out.root = attempt r.u32();
+    for (i in Range(jointCount as int64))
+    {
+        attempt r.u32(); // the joint's id (the file's order is what counts)
+        var joint: JointData;
+        joint.name = attempt r.string();
+        joint.bind = attempt r.mat4();
+        let childCount = attempt r.u32();
+        joint.children = attempt r.items<uint32>(childCount as int64);
+        out.joints.append(take(joint));
+    }
+    for (j in out.joints)
+    {
+        for (c in j.children) { if (c >= jointCount) { return Error("a joint's child past the joints"); } }
+    }
+    if (out.root >= jointCount) { return Error("the root joint is past the joints"); }
+    for (v in out.vertices)
+    {
+        for (k in Range(4L))
+        {
+            if (v.weights[k] > 0.0f && (v.joints[k] < 0 || v.joints[k] as uint32 >= jointCount))
+            {
+                return Error("a vertex weighted to a joint past the joints");
+            }
+        }
+    }
+    // Bind poses are in the mesh's space, so the joints are in or near the mesh. A rig exported without its
+    // armature's transform (spiderman.fl3d: a skeleton in centimeters, z up, round a mesh 1.9 units tall) has them
+    // far outside it, and no animation can move its mesh right.
+    let size = length(out.bounds.size());
+    for (j in out.joints)
+    {
+        let at = j.bind.translation();
+        let outside = length(maxv(maxv(out.bounds.lo - at, at - out.bounds.hi), Vec3{}));
+        if (outside > size)
+        {
+            eprint(f"flame: {path}: joint '{j.name}' binds at {at.x} {at.y} {at.z}, outside the mesh by {outside / size} of its size");
+            return Error("the skeleton isn't in the mesh's space (exported without the armature's transform?)");
+        }
+    }
+    return out;
+}
+
+def loadAnimation(path: const String&) -> Result<AnimationData>
+{
+    var r = attempt open(path, "FLAN");
+    var out: AnimationData;
+    out.name = attempt r.string();
+    out.length = attempt r.f32();
+    let frameCount = attempt r.u32();
+    for (f in Range(frameCount as int64))
+    {
+        var frame: KeyFrame;
+        frame.time = attempt r.f32();
+        let joints = attempt r.u32();
+        for (j in Range(joints as int64)) { frame.pose.append(Transform::fromMatrix(attempt r.mat4())); }
+        out.frames.append(take(frame));
+    }
+    if (out.frames.len() == 0L) { return Error("an animation without keyframes"); }
+    // Some files list their keyframes out of order (cyborg's go 0, 128, 163, 81, 29...): sampling wants them by time.
+    sortBy(out.frames, (a, b) => a.time < b.time);
+    return out;
+}
+
+def loadLevel(path: const String&) -> Result<LevelData>
+{
+    var r = attempt open(path, "FLEN");
+    var out: LevelData;
+    let materialCount = attempt r.u32();
+    for (i in Range(materialCount as int64)) { out.materials.append(attempt r.string()); }
+    let brushCount = attempt r.u32();
+    for (b in Range(brushCount as int64))
+    {
+        var brush: Brush;
+        brush.material = attempt r.u32();
+        attempt r.u32();
+        let (vertexCount, indexCount) = attempt geometryHeader(r, sizeof(StaticVertex));
+        brush.mesh.vertices = attempt r.items<StaticVertex>(vertexCount);
+        brush.mesh.indices = attempt r.items<uint32>(indexCount);
+        attempt checkIndices(path, brush.mesh.indices, vertexCount);
+        brush.mesh.bounds = boundsOf<StaticVertex>(brush.mesh.vertices, (v) => v.position);
+        out.bounds.enclose(brush.mesh.bounds.lo);
+        out.bounds.enclose(brush.mesh.bounds.hi);
+        if (brush.material >= materialCount) { return Error("a brush's material past the level's materials"); }
+        out.brushes.append(take(brush));
+    }
+    return out;
+}
+
+// ---- tests (nsc test flame/content.ns, from the NightSummit folder: they read the Showcase's assets)
+
+const MODELS = "../Showcase/Assets/Models/";
+
+test "the vertex layouts are the engine's"
+{
+    expectEq(sizeof(StaticVertex), 56L);
+    expectEq(sizeof(SkinnedVertex), 88L);
+}
+
+test "a static model: the cube"
+{
+    match loadMesh(MODELS + "cube.fl3d")
+    {
+        ok m => {
+            expectEq(m.vertices.len(), 24L);
+            expectEq(m.indices.len(), 36L);
+            expect(m.bounds.size().x > 0.0f);
+        },
+        error e => { eprint(e.message); expect(false); },
+    }
+}
+
+def riggedAgrees() -> Result<bool>
+{
+    let rig = attempt loadRiggedMesh(MODELS + "dude.fl3d");
+    let anim = attempt loadAnimation(MODELS + "dude.fl3d.anim");
+    return rig.joints.len() == 16L && anim.frames[0].pose.len() == 16L && anim.length > 0.0f &&
+           (attempt isRigged(MODELS + "dude.fl3d")) && !(attempt isRigged(MODELS + "cube.fl3d"));
+}
+
+test "a rigged model and its animation agree on the joints"
+{
+    expect(riggedAgrees().valueOr(false));
+}
+
+// Whether cyborg's keyframes, stored out of order, come out in order.
+def keyframesInOrder() -> Result<bool>
+{
+    let clip = attempt loadAnimation("../Showcase/Assets/Models/cyborg.fl3d.anim");
+    for (i in Range(1L, clip.frames.len())) { if (clip.frames[i].time < clip.frames[i - 1L].time) { return false; } }
+    return clip.frames.len() == 8L;
+}
+
+test "keyframes come out in time order, whatever order the file has them in"
+{
+    expect(keyframesInOrder().valueOr(false));
+}
+
+// The share of a model's triangles whose bitangent (at their first corner) points along +v.
+def alongVShare(path: const String&) -> Result<float32>
+{
+    let m = attempt loadMesh(path);
+    var along = 0L;
+    var all = 0L;
+    for (var t = 0L; t < m.indices.len(); t += 3L)
+    {
+        let a = m.vertices[m.indices[t] as int64];
+        let b = m.vertices[m.indices[t + 1L] as int64];
+        let c = m.vertices[m.indices[t + 2L] as int64];
+        let d1 = b.uv - a.uv;
+        let d2 = c.uv - a.uv;
+        let det = d1.x * d2.y - d2.x * d1.y;
+        if (absf(det) < 1e-12f) { continue; }
+        let dv = ((c.position - a.position) * d1.x - (b.position - a.position) * d2.x) * (1.0f / det);
+        all++;
+        if (dot(dv, a.bitangent) > 0.0f) { along++; }
+    }
+    return along as float32 / all as float32;
+}
+
+test "models' bitangents point along +v, as the levels' do (dummy's were exported along -v)"
+{
+    expect(alongVShare(MODELS + "dummy_static.fl3d").valueOr(0.0f) > 0.99f);
+    expect(alongVShare(MODELS + "megaphone.fl3d").valueOr(0.0f) > 0.99f);
+}
+
+test "meshes appended into one keep their triangles, placed and still facing out"
+{
+    var cube: MeshData;
+    match loadMesh(MODELS + "cube.fl3d") { ok m => { cube = m; }, error e => { expect(false); return; } }
+    var both: MeshData;
+    appendMesh(both, cube, Mat4::identity());
+    appendMesh(both, cube, Mat4::trs(Vec3{10.0f, 0.0f, 0.0f}, Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, 0.7f), Vec3{2.0f, 2.0f, 2.0f}));
+    appendMesh(both, cube, Mat4::scale(Vec3{-1.0f, 1.0f, 1.0f}));     // mirrored
+    expectEq(both.vertices.len(), cube.vertices.len() * 3L);
+    expectEq(both.indices.len(), cube.indices.len() * 3L);
+    expect(both.bounds.hi.x > 11.0f && both.bounds.lo.x < -0.9f);
+    for (var t = 0L; t < both.indices.len(); t += 3L)
+    {
+        let a = both.vertices[both.indices[t] as int64];
+        let b = both.vertices[both.indices[t + 1L] as int64];
+        let c = both.vertices[both.indices[t + 2L] as int64];
+        expect(dot(cross(b.position - a.position, c.position - a.position), a.normal) > 0.0f);
+    }
+}
+
+def levelCounts() -> Result<(int64, int64)>
+{
+    let level = attempt loadLevel("../Showcase/Assets/Maps/map.flen");
+    return (level.materials.len(), level.brushes.len());
+}
+
+test "a level: its materials and brushes"
+{
+    let (materials, brushes) = levelCounts().valueOr((0L, 0L));
+    expectEq(materials, 2L);
+    expectEq(brushes, 5L);
+}
+
+test "a static model read as rigged says why it can't be"
+{
+    match loadRiggedMesh(MODELS + "cube.fl3d")
+    {
+        ok _ => expect(false),
+        error e => expect(String(e.message) == "vertices of another layout"),
+    }
+}
+
+test "a rig whose skeleton is elsewhere than its mesh says so"
+{
+    match loadRiggedMesh(MODELS + "spiderman.fl3d")
+    {
+        ok _ => expect(false),
+        error e => expect(String(e.message) == "the skeleton isn't in the mesh's space (exported without the armature's transform?)"),
+    }
+}
+
+// A sheet of 200 by 200 squares, 1 cm each, in gentle waves: two charts of its texture, the squares left of x = 1
+// and those right of it (whose uvs start at 10), which share the places of the vertices on their seam but not them.
+def sheet() -> MeshData
+{
+    var mesh: MeshData;
+    let height = (x: float32, z: float32) => 0.05f * sinf(x * 3.0f) * cosf(z * 2.0f);
+    for (half in [0L, 1L])
+    {
+        let base = mesh.vertices.len();
+        for (j in Range(201L))
+        {
+            for (i in Range(101L))
+            {
+                let x = (half * 100L + i) as float32 * 0.01f;
+                let z = j as float32 * 0.01f;
+                let p = Vec3{x, height(x, z), z};
+                let uv = Vec2{x + half as float32 * 10.0f, z};
+                mesh.vertices.append(StaticVertex{p, Vec3{0.0f, 1.0f, 0.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 1.0f}, uv});
+                mesh.bounds.enclose(p);
+            }
+        }
+        for (j in Range(200L))
+        {
+            for (i in Range(100L))
+            {
+                let a = (base + j * 101L + i) as uint32;
+                let b = a + 1u;
+                let c = a + 101u;
+                let d = c + 1u;
+                for (k in [a, d, b, a, c, d]) { mesh.indices.append(k); }
+            }
+        }
+    }
+    return mesh;
+}
+
+test "clustering keeps a mesh's shape to within a cell, in far fewer triangles"
+{
+    let fine = sheet();
+    let height = (x: float32, z: float32) => 0.05f * sinf(x * 3.0f) * cosf(z * 2.0f);
+    let levels = coarser(fine);
+    expectEq(levels.len(), 6L);
+    var last = fine.indices.len();
+    for (level in levels)
+    {
+        expect(level.mesh.indices.len() * 5L <= last * 3L);
+        last = level.mesh.indices.len();
+        for (v in level.mesh.vertices) { expect(absf(v.position.y - height(v.position.x, v.position.z)) < level.cell); }
+        expect(level.mesh.bounds.lo.x > fine.bounds.lo.x - level.cell && level.mesh.bounds.hi.z < fine.bounds.hi.z + level.cell);
+        for (i in level.mesh.indices) { expect((i as int64) < level.mesh.vertices.len()); }
+    }
+    expect(levels[3].mesh.indices.len() < fine.indices.len() / 50L);
+}
+
+test "clustering keeps the charts of a texture apart, and still joined where they meet"
+{
+    let fine = sheet();
+    let level = clustered(fine, 0.08f, chartsOf(fine));
+    let right = (v: const StaticVertex&) => v.uv.x > 5.0f;
+    // no triangle reaches across the seam in the texture
+    for (var t = 0L; t < level.indices.len(); t += 3L)
+    {
+        let a = right(level.vertices[level.indices[t] as int64]);
+        expect(right(level.vertices[level.indices[t + 1L] as int64]) == a && right(level.vertices[level.indices[t + 2L] as int64]) == a);
+    }
+    // each chart's vertices nearest the seam are where the other chart's are
+    var joined = 0L;
+    var seam = 0L;
+    for (v in level.vertices)
+    {
+        if (!right(v) || v.position.x > 1.04f) { continue; }     // in the cells the seam crosses
+        seam++;
+        for (w in level.vertices) { if (!right(w) && w.position.x == v.position.x && w.position.z == v.position.z) { joined++; break; } }
+    }
+    expect(seam > 0L);
+    expectEq(joined, seam);
+}

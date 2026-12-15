@@ -1,0 +1,222 @@
+// scenes::people - passers-by: Quaternius' rigged characters (the "Ultimate Modular Men" and "Women" packs, from
+// Poly Pizza; fetch.ns downloads them into assets/people/). They are low-poly and flat-colored, each drawn with one
+// palette material (flame::gltf's paletteOf). A person is one of them dressed: some of its colors changed (a hoodie, a
+// skirt, hair), at a size. Walkers go round one of the scene's routes, their walk played at the pace that keeps
+// their feet from sliding; others stand about, idling or reaching for something.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::materials;
+import flame::gltf;
+import flame::scene;
+import flame::renderer;
+import scenes::common;
+
+// The clips kept of each character's 24.
+def keptClips() -> List<String>
+{
+    return [String("Walk"), String("Idle"), String("Idle_Neutral"), String("Interact")];
+}
+
+// A character, read (paletted), and how its walk goes: how fast it carries the character at 1x and its own size
+// (units a second), and the yaw it faces in its own space.
+struct Person
+{
+    var model: RiggedGltf;
+    var stride: float32;
+    var facing: float32;
+}
+
+def readPerson(name: const String&) -> Result<Person>
+{
+    let path = f"{DOWNLOADS}people/{name}.glb";
+    var model: RiggedGltf;
+    match loadRiggedGltf(path, keptClips())
+    {
+        ok m => { model = m; },
+        error e =>
+        {
+            eprint(f"flame: {path}: {e.message} (nsc fetch.ns --run seoul downloads the passers-by)");
+            return Error("a character that isn't there");
+        }
+    }
+    model.paletted();
+    let skeleton = Skeleton::of(model.rig);
+    let walk = model.clip(String("Walk"));
+    let left = skeleton.find(String("Foot.L"));
+    let right = skeleton.find(String("Foot.R"));
+    if (walk.isNone() || left < 0L || right < 0L) { return Error("a character without a walk, or feet"); }
+    let v = groundVelocity(skeleton, walk.value(), left, right);
+    // (the planted foot goes back, so the character faces the other way)
+    return Person{take(model), length(v), atan2f(-v.x, -v.z)};
+}
+
+// The characters loaded so far: their models, their meshes on the GPU, and how their walk goes.
+struct Cast
+{
+    var names: List<String>;
+    var models: List<RiggedGltf>;
+    var meshes: List<int64>;
+    var strides: List<float32>;     // how fast their walk carries them, at 1x and their own size (units a second)
+    var facings: List<float32>;     // the yaw they face in their own space
+
+    def load(r: Renderer&, name: const String&) -> Result<int64>
+    {
+        for (i in Range(names.len())) { if (names[i] == name) { return i; } }
+        var person = attempt readPerson(name);
+        meshes.append(attempt r.addRiggedMesh(person.model.rig));
+        strides.append(person.stride);
+        facings.append(person.facing);
+        names.append(name.copy());
+        models.append(take(person.model));
+        return names.len() - 1L;
+    }
+}
+
+// Who a person is: a character, its size, and colors (sRGB) for some of its materials, by their names.
+struct Look
+{
+    var model: String;
+    var scale: float32 = 0.95f;
+    var colors: List<(String, Vec3)>;
+}
+
+def look(model: int8*, scale: float32, colors: const List<(String, Vec3)>&) -> Look
+{
+    return Look{String(model), scale, colors.copy()};
+}
+
+def wearing(material: int8*, color: Vec3) -> (String, Vec3) { return (String(material), color); }
+
+// A person's material: their character's palette, recolored, and made of cloth and skin (the files' materials are
+// all a little metallic and shiny, as Blender exports them unless told otherwise).
+def dressed(r: Renderer&, cast: const Cast&, m: int64, l: const Look&) -> Result<int64>
+{
+    var materials = cast.models[m].materials.copy();
+    for (i in Range(materials.len()))
+    {
+        let name = materials[i].name;
+        materials[i].metallic = 0.0f;
+        materials[i].roughness = 0.75f;
+        if (name == "Skin" || name == "Skin_Darker") { materials[i].roughness = 0.55f; }
+        if (name == "Eye") { materials[i].roughness = 0.15f; }
+        if (name.contains(String("Hair"))) { materials[i].roughness = 0.6f; }
+        if (name == "Gold" || name == "Earrings") { materials[i].metallic = 1.0f; materials[i].roughness = 0.35f; }
+        for (want, color in l.colors)
+        {
+            if (want == name)
+            {
+                materials[i].colorFactor = Vec4{toLinear(color.x), toLinear(color.y), toLinear(color.z), 1.0f};
+            }
+        }
+    }
+    return attempt r.addMaterial(paletteOf(materials));
+}
+
+// Someone walking `route`, `along` it, at `speed`.
+def addWalker(scene: Scene&, r: Renderer&, cast: Cast&, l: const Look&, route: int64, along: float32, speed: float32) -> Result<void>
+{
+    let m = attempt cast.load(r, l.model);
+    let material = attempt dressed(r, cast, m, l);
+    var animator = Animator{};
+    animator.add(cast.models[m].clip(String("Walk")).value());
+    animator.play(String("Walk"));
+    animator.step(along * 0.37f);            // (each a step apart from the others)
+    let id = scene.addAnimator(animator);
+    let (p, way) = scene.routes[route].at(along);
+    let heading = atan2f(way.x, way.z);
+    let facing = cast.facings[m];
+    let at = Transform{p, Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, heading - facing), Vec3{l.scale, l.scale, l.scale}};
+    scene.world.spawn(Pedestrian{Name{l.model.copy()}, at, RiggedModel{cast.meshes[m], material, id},
+                                 Walker{route, along, speed, cast.strides[m] * l.scale, facing, heading, speed}});
+    return;
+}
+
+// Someone standing at `at`, facing `yaw` (0: +z), playing `clip` from `phase` seconds in.
+def addStander(scene: Scene&, r: Renderer&, cast: Cast&, l: const Look&, at: Vec3, yaw: float32, clip: int8*,
+               phase: float32 = 0.0f) -> Result<void>
+{
+    let m = attempt cast.load(r, l.model);
+    let material = attempt dressed(r, cast, m, l);
+    let found = cast.models[m].clip(String(clip));
+    if (found.isNone()) { return Error("a character without that clip"); }
+    var animator = Animator{};
+    animator.add(found.value());
+    animator.play(String(clip));
+    animator.step(phase);
+    let id = scene.addAnimator(animator);
+    let t = Transform{at, Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw - cast.facings[m]), Vec3{l.scale, l.scale, l.scale}};
+    scene.world.spawn(Character{Name{l.model.copy()}, t, RiggedModel{cast.meshes[m], material, id}});
+    return;
+}
+
+// ---- tests (they read assets/people/: nsc fetch.ns --run seoul)
+
+// How fast a walker's planted foot slides over the ground, on average, as it walks a straight route at `speed`; how
+// fast it drifts along the way it walks; and which way the walker faces.
+def slide(name: const String&, scale: float32, speed: float32) -> Result<(float32, float32, Vec3)>
+{
+    let person = attempt readPerson(name);
+    var scene: Scene;
+    let route = scene.addRoute(Route::loop([Vec3{0.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 200.0f}, Vec3{1.0f, 0.0f, 200.0f}, Vec3{1.0f, 0.0f, 0.0f}]));
+    var animator = Animator{};
+    let walk = person.model.clip(String("Walk")).value();
+    animator.add(walk);
+    animator.play(String("Walk"));
+    let id = scene.addAnimator(animator);
+    scene.world.spawn(Pedestrian{Name{name.copy()}, Transform{Vec3{}, Quat::identity(), Vec3{scale, scale, scale}}, RiggedModel{0L, 0L, id},
+                                 Walker{route, 10.0f, speed, person.stride * scale, person.facing, 0.0f, speed}});
+    let skeleton = Skeleton::of(person.model.rig);
+    let feet = [skeleton.find(String("Foot.L")), skeleton.find(String("Foot.R"))];
+    let below = [plantedBelow(skeleton, walk, feet[0]) * scale, plantedBelow(skeleton, walk, feet[1]) * scale];
+    var slid = 0.0f;
+    var drift = 0.0f;
+    var seconds = 0.0f;
+    var before: List<Vec3>;
+    var facing = Vec3{};
+    let dt = 1.0f / 120.0f;
+    for (i in Range(480L))
+    {
+        scene.update(dt);
+        var at: List<Vec3>;
+        for (e in scene.world: has[Transform, RiggedModel, Walker])
+        {
+            let model = skeleton.posed(sample(walk, scene.animators[e.animator].time));
+            for (f in feet) { at.append(e.matrix().transformPoint(model[f].translation())); }
+            facing = e.orientation.rotate(Vec3{0.0f, 0.0f, -1.0f});
+        }
+        if (before.len() == 2L)
+        {
+            for (k in Range(2L))
+            {
+                if (before[k].y < below[k] && at[k].y < below[k])
+                {
+                    let d = at[k] - before[k];
+                    slid += length(Vec3{d.x, 0.0f, d.z});
+                    drift += d.z;
+                    seconds += dt;
+                }
+            }
+        }
+        before = at;
+    }
+    return (slid / seconds, drift / seconds, facing);
+}
+
+test "a walker's planted foot stays where it lands, and it faces the way it walks"
+{
+    for (name, scale, speed in [(String("man_casual"), 0.95f, 1.25f), (String("woman_suit"), 0.9f, 1.05f)])
+    {
+        let (speedOfFoot, drift, facing) = slide(name, scale, speed).valueOr((100.0f, 100.0f, Vec3{}));
+        // A foot speeds up a little as it rolls from heel to toe, which a steady pace can't follow; but it doesn't creep
+        // either way. (Taking whichever foot is lower for the planted one counts the other as it swings down, and
+        // slides at three quarters of the walking speed.)
+        expect(speedOfFoot < speed * 0.15f && absf(drift) < speed * 0.04f);
+        expect(dot(facing, Vec3{0.0f, 0.0f, 1.0f}) > 0.99f);
+    }
+}

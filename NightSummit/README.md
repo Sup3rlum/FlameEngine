@@ -1,0 +1,320 @@
+# Flame on NightSummit
+
+The main parts of Flame, rewritten in [NightSummit](https://github.com/Sup3rlum/ProjectNightSummit): its math, its
+asset formats, the ECS scene, skeletal animation and the deferred PBR renderer, on Vulkan 1.3 instead of Direct3D. It
+reads the repository's own assets: the levels in `Showcase/Assets/Maps`, and the models and rigged characters in
+`Showcase/Assets/Models`, animated by their `.anim` sequences. It also reads glTF and GLB, for models from elsewhere,
+rigged and animated ones included.
+
+The showcase has five scenes. **The alley** (the default) is a back alley built from
+[Poly Haven](https://polyhaven.com)'s free models and textures. **Seoul** is a lane of shops and restaurants in Seoul
+at night after rain: every sign, shopfront and lit window is a rectangle light, the signs' words are real Korean, and
+people walk up the lane and along the street. **The cove** is a smugglers' cove from Poly Haven's Smuggler's Cove
+collection: photoscanned cliffs, a fort, ships at anchor and a pier, about 39 million triangles in all.
+**The castle** is the Castle level with every material made for it, and a courtyard laid out to show what the
+renderer does. **Sponza** is Flame's own showcase scene.
+
+<img src="docs/alley.jpg" width="900">
+<img src="docs/factory.jpg" width="900">
+<img src="docs/cobbles.jpg" width="900">
+<img src="docs/night.jpg" width="900">
+<img src="docs/seoul.jpg" width="900">
+<img src="docs/signs.jpg" width="900">
+<img src="docs/tent.jpg" width="900">
+<img src="docs/corner.jpg" width="900">
+<img src="docs/rooftops.jpg" width="900">
+<img src="docs/cove.jpg" width="900">
+<img src="docs/fort.jpg" width="900">
+<img src="docs/bay.jpg" width="900">
+<img src="docs/lanterns.jpg" width="900">
+<img src="docs/castle.jpg" width="900">
+<img src="docs/spheres.jpg" width="900">
+<img src="docs/cars.jpg" width="900">
+<img src="docs/dusk.jpg" width="900">
+<img src="docs/atrium.jpg" width="900">
+
+## Running it
+
+You need `nsc` (NightSummit's compiler), a GPU with Vulkan 1.3, and GLFW. The alley, Seoul and the cove also need
+curl, once, to download their assets. `glslc` is needed only to change the shaders: the compiled SPIR-V is in
+`shaders/`. Run everything from this folder, since it reads `../Showcase/Assets` and `assets/`.
+
+```sh
+./build.sh                  # or NSC=/path/to/nsc ./build.sh
+nsc fetch.ns --run          # once: the three scenes' models and textures (about 1 GB) into assets/
+                            # (nsc fetch.ns --run alley: only the alley's, about 200 MB; --run seoul: about
+                            # 165 MB; --run cove: about 700 MB)
+./showcase                  # the alley
+./showcase --scene seoul    # Seoul
+./showcase --scene cove     # the cove
+./showcase --scene castle   # the castle
+./showcase --scene sponza   # Sponza
+./showcase --map Castle     # any level in ../Showcase/Assets/Maps, in Sponza's place
+./build.sh test             # every module's tests
+```
+
+**Controls.** W A S D move, Space and C go up and down, and dragging with the left mouse button looks around. Hold
+Shift to move faster. Hold T to run the day forward and G to run it back, from sunrise to night. Press 1, 2 and 3 to
+toggle shadows, ambient occlusion and reflections, 4 to toggle the coarser meshes drawn far off, 5 to toggle bloom, 6
+parallax occlusion mapping and 7 the rectangle lights; Esc quits. The title bar shows the time of day, the frame rate
+and what was drawn.
+
+**Options.** `--view` starts at a camera preset (alley 0 to 4, Seoul 0 to 4, cove 0 to 4, castle 0 to 5, Sponza 0 to
+3), or `--camera x,y,z,yaw,pitch` (in degrees) anywhere. `--hour` sets the time of day: 6 is sunrise, 18 sunset, and
+it's night by 21. The alley starts at 16.8 (16:48), Seoul at 21.5, the cove at 16.5, the castle at 13.5. `--off`
+starts without some of the renderer's features, as the keys toggle them: any of `shadows`, `occlusion`,
+`reflections`, `coarser`, `bloom`, `parallax` and `rectangles`, separated by commas (`--coarser off` is
+`--off coarser`). The comparisons in the [repository's README](../README.md) are made with it.
+
+**Without a window.** `./showcase --png out.png --view 1` renders one frame into a PNG. `--time` is how many seconds
+the scene runs first (2 by default), and `--size 1280x720` sets the image size. The Vulkan validation layer is on
+whenever it's installed, and the program prints how many errors it reported (none, at the time of writing).
+
+## The alley
+
+Poly Haven's "Hidden Alley" collection is a set of modular building kits and props. `fetch.ns` downloads them as
+glTF with JPEG textures, along with three of Poly Haven's ground textures. `flame/gltf.ns` reads them, and
+`scenes/alley.ns` puts them together:
+
+- **Four buildings**, assembled piece by piece from two facade kits. Plastered apartments run along the west side:
+  five floors, three back doors, and balcony doors onto a fire escape. A brick factory runs along the east side:
+  six floors, with garage and loading doors. Lower blocks face the alley across the streets at either end. Each
+  building is a list of walls per 3 m column, with windows of several sizes, a band between floors, a crown, and a
+  base below the sidewalk. Where a building turns onto the street, the kit's corner pieces are used. A seeded hash
+  picks which windows are lit.
+- **The fire escape**, from its kit's landings, railings, stairs (stretched to the 3 m floors) and a drop ladder.
+- **Props**: drainpipes, ducts, air conditioners, bins and rubbish bags, crates, barrels, tyres, a boombox, a rat,
+  a covered car, road barriers, a hydrant, a manhole, a graffitied shutter with its spray cans, and a camera.
+- **The ground**: cobbles between curbed sidewalks, and asphalt on the streets. Each texture set's height map drives
+  parallax occlusion. The ground is wet. Water pools where the height map is low, so the gaps between the cobbles
+  are dark and mirror smooth, and the screen-space reflections show the walls and the sky in them.
+- **Lights**: a lamp over each back door, security lights over the factory's doors, and street lamps at the
+  corners, eight spot lights in all (the renderer's limit). There is also a flickering fire in a barrel stove,
+  and lit windows.
+
+At 16:48 the sun is low over the apartments. The factory wall is half in sunlight, with the shadow's edge running
+along it. Hold T: the sun sets around 18:00, and by 21:00 only the lamps, the fire and the windows give light,
+which the wet cobbles reflect.
+
+The kits are hundreds of small meshes that share a few dozen materials. Each mesh is drawn five times (four shadow
+cascades and the G-buffer), so drawing them one at a time would mean thousands of draws. Instead, the scene merges
+every piece that shares a material into one mesh before uploading it (`Batches` in `scenes/common.ns`). The result
+is 60 draws for 1.6 million triangles. The textures are decoded in parallel, so the alley loads in about 8 seconds,
+and it runs at about 100 fps on a laptop RTX 3050.
+
+## Seoul
+
+A golmok, a back lane of shops and restaurants in Seoul, at half past nine after rain. The lane is 5 m wide and 44 m
+long, and runs out onto a main street. `scenes/seoul.ns` builds most of it, and Poly Haven provides the textures and
+the smaller street furniture:
+
+- **Twenty buildings** of three to seven floors, clad in Poly Haven's wall tiles and cladding. Each is a list of
+  floors, with a letter per window: dark glass, a home's light behind curtains, an office's behind blinds, or a
+  business's name across it. Shops and restaurants are open on the ground floor under light-box signs, lit from
+  inside, and the closed ones are shuttered. Roofs have stair huts, water tanks and air conditioners, for the view
+  from above.
+- **Lettering.** The signs say real things in Korean: 포장마차, 노래연습장, PC방, 편의점 24시. `scenes/lettering.ns`
+  draws them stroke by stroke. A Hangul syllable is built from its letters as it is written: its first consonant,
+  its vowel and any final consonant, each in the place the vowel's shape decides. That covers all 11,172 syllables,
+  with Latin capitals and digits beside them. Neon tubes are bent along the strokes, and light boxes, menus, tarps
+  and road markings have them painted on.
+- **Inside the shops**: steel tables and red stools, grills under hoods for the barbecue restaurants, shelves of
+  goods in the convenience stores and pharmacies, menus on the walls, and lamps.
+- **The street**: a street-food tent glowing orange, with tables, bulbs and lettering. Also drum tables, crates,
+  plastic chairs, vending machines, a payphone, lanterns, potted plants, gas pipes, air conditioners, and utility
+  poles with street lamps and the cables strung between them and the buildings. The asphalt is wet, and puddles
+  reflect the signs.
+- **Lights**: about 250 rectangle lights (the signs, shopfronts, neon and lit windows), 44 point lights (lamps in
+  the shops, bulbs, lanterns and sconces) and six street lamps.
+- **People**: ten passers-by and six who stand about, nine of Quaternius' characters in clothes of their own colours
+  (`scenes/people.ns`). Six walk up the lane, along the main street, across it and back; four walk the main street's
+  pavements, crossing over at either end. Of the six who stand, one is on the payphone, one buys a drink from the
+  vending machine, one waits in the tent's door, two talk on the far pavement, and one stands outside the convenience
+  store.
+
+**Walking.** The characters come as GLB files, with a skeleton, skins and two dozen animations made in place.
+`loadRiggedGltf` in `flame/gltf.ns` merges a character's meshes onto one skeleton, mirrors its bind poses and
+keyframes into Flame's left-handed space, and gathers its flat-coloured materials into one small palette texture,
+since a rigged model is drawn with one material. A walker (`Walker` in `flame/scene.ns`) follows a route, a loop of
+corners rounded off, up and down the curbs. The walk is played at the pace that keeps its feet on the ground:
+`groundVelocity` in `flame/animation.ns` measures how fast a planted foot goes back under the body when the clip
+plays at 24 frames a second, and a walker plays its walk faster or slower by how its own speed compares. A walker
+slows behind another going its way, and of two whose paths cross, one gives way. A test in `scenes/seoul.ns` checks
+that the routes keep clear of the walls, of everything on the ground, of the people standing, and of each other where
+they run opposite ways.
+
+**Rectangle lights.** A lit sign is a rectangle, not a point. The light it sends into a surface's GGX lobe has no
+closed form, but the light it sends through a clamped cosine does. Heitz, Dupuy, Hill and Neubelt's *linearly
+transformed cosines* (2016) bend the cosine into a lobe very like GGX's with a 3×3 matrix. A table gives that matrix
+for each roughness and viewing angle, and the lighting pass brings the rectangle's corners through it and integrates
+the polygon edge by edge. The table is fitted here: `flame/ltc.ns` fits it on every core, and `fit-ltc.ns` writes it
+to `shaders/ltc.bin`. The module's tests check the lighting pass's integral and the fitted lobes against brute force.
+A light can be lit on both sides, and each has a range beyond which it is skipped. Each frame, the renderer keeps the
+64 nearest rectangle lights whose range is in view, and likewise the 64 nearest point lights.
+
+**Bloom.** Bright light spreads into what is around it: the HDR image is downsampled over six levels and added
+back on the way up. Each scene sets its strength, and only Seoul sets one.
+
+With the sun down, the shadow cascades are only cleared, not drawn. Seoul loads in about 6 seconds and runs at
+about 50 fps on a laptop RTX 3050. Without its rectangle lights it reaches the 60 fps vsync cap.
+
+## The cove
+
+Poly Haven's "Smuggler's Cove" collection is a set of photoscanned coastal cliffs and rocks, a modular fort and pier,
+three ships, cargo and plants. `fetch.ns` downloads them (about 700 MB) with three ground textures, and
+`scenes/cove.ns` puts them together:
+
+- **The bay**, between two headlands. Each side is three cliff scans placed end to end, and more round the headlands'
+  tips, where they meet the open sea. Shelves of rock run along the waterline, boulders lie on the sand, and the beach
+  curves out to the cliffs.
+- **The fort**, built from its kit on the eastern headland: four round towers, thick walls with a walk behind the
+  parapet, seven cannons on the walls over the bay and the sea, and a gate.
+- **The pier**, from its kit, running out from the beach to a pinnace. Two Dutch ships lie at anchor further out.
+- **Cargo**: barrels, crates, buckets and a treasure chest on the beach and the pier. Lanterns stand along the pier,
+  by the gate and on the wall walk, each with a flickering light, for the dusk.
+- **The ground**: a 400 by 430 m heightfield in one layered material. Its layers are wet sand by the water, moss over
+  rock (an aerial scan), and patches of bare, rocky ground, with more of that on slopes and toward the rims. The mesh
+  carries each layer's weight in its uvs, and the shader mixes the layers where their height maps stand highest: sand
+  fills the hollows between stones instead of fading through them. Each layer tiles at its own scale, from where it is.
+- **Plants**: ferns, grass, sorrel and larger plants in patches over the headlands. Their leaves are drawn on cards,
+  cut out by their alpha maps. The smallest are drawn only as far off as they would still be more than a pixel or two.
+- **The sea**: two layers of drifting waves, which the screen-space reflections fill with the cliffs and the ships.
+
+The cliff scans are millions of triangles each, and the whole cove is about 39 million. Drawn as it is, five times a
+frame (four shadow cascades and the G-buffer), it ran at 23 fps. What brings it to between 40 and 70 fps on a laptop
+RTX 3050, depending on the view:
+
+- **Coarser meshes.** When the scene loads, every mesh of 8,192 triangles or more gets up to six coarser versions,
+  made by vertex clustering (`clustered` in `flame/content.ns`). Its vertices are merged per cell of a grid, from 2 cm
+  to 64 cm. A cell keeps the texture's charts apart, so seams don't smear, and splits by which way its normals face,
+  so thin walls keep both sides. A version is kept only if it has at most 60% of the last one's triangles. Each frame,
+  each mesh is drawn with its coarsest version whose cells are at most a pixel and a half wide where it is, or two
+  texels of the shadow cascade. That takes the shadows from 67 million triangles a frame to between 10 and 25 million.
+  Up close, nothing changes, and from a few meters off the difference is hard to see (about 33 dB PSNR against
+  `--coarser off`).
+- **Culling.** Each cascade and the camera skip what is outside them, and the small plants what is beyond their reach.
+- **Loading** is parallel. The textures are decoded and the coarser meshes made on every core, the biggest meshes first,
+  handed to the threads as they finish. Every mesh and its coarser versions are uploaded through one staging buffer. The
+  cove loads in about 10 seconds and uses about 4.2 GB of video memory.
+
+## The castle
+
+The Castle level comes with one material name for all of it, so the scene gives each part its own: sandstone
+walls, granite towers and a limestone keep in dressed stone, a cobbled courtyard, and grass round the outside.
+Each is sized to the level's texture coordinates, so a course of stone is about 60 cm. Along the keep's south side,
+where the early afternoon sun gets past the walls, from west to east:
+
+- **Spheres** on a stepped plinth of polished black marble: gold in front and red plastic behind, from mirror
+  smooth on the left to fully rough on the right. The plinth reflects them, and they reflect each other.
+- **Blocks**, one for each of the material patterns: ashlar, brick, cobbles, planks, tiles, marble, cloth and
+  brushed copper. Those with relief use parallax occlusion mapping.
+- **The helmet**, turning on a marble pedestal under a spot light.
+- **Two cars.** The McLaren turns on a steel disc under three spot lights, and the Koenigsegg is parked beside it.
+  Both are in flake paint.
+- **The characters**, walking and posing, and benches and tables.
+- **Torches** on the walls, each with a flickering light.
+
+At 13:30 everything there is in the sun. Hold T to watch the tower shadows sweep across the courtyard. By 18:00
+the sun has gone behind the walls, and the torches and the spot lights take over.
+
+## What maps to what
+
+| Flame (C++) | Here | |
+|---|---|---|
+| `Core/Math` (TVector, TQuaternion, TMatrix4, FTransform, AABB) | `flame/math.ns` | column-major `Mat4`, left-handed like Flame (x right, y up, z forward), Vulkan's 0 to 1 depth |
+| `ContentSystem/ImportScripts` (IS_Mesh, IS_RiggedMesh, IS_AnimationSequence, IS_Level) | `flame/content.ns` | `.fl3d`, `.fl3d.anim` and `.flen` readers, which check every count and index against the file; meshes' coarser versions |
+| `GameSystem/Animation` (Skeleton, SkeletonPose, AnimationComponent) | `flame/animation.ns` | keyframes sampled with slerp; skinning matrices for the GPU; how fast a walk clip carries its model |
+| `GameSystem/EntityComponent`, `GameSystem/Common/Scene` | `flame/scene.ns` | components are plain structs, and entity types are structs made of them, kept in a NightSummit `Bag` (archetype tables, like Flame's EntityWorld); walkers on routes |
+| `GameSystem/Material`, `.flmt` files | `flame/materials.ns` | materials drawn in code from a description (a pattern, colors, roughness, metal, relief); the levels' `.flmt` files aren't in the repository |
+| `FlameRI` | `flame/rhi.ns` | textures with mip chains, samplers, descriptor sets and pipelines, over NightSummit's `vulkan` library |
+| `Renderer/Deferred`, `DXShaders/Renderer` | `flame/renderer.ns`, `shaders/` | the deferred renderer |
+| | `flame/gltf.ns` | glTF 2.0 models, as `.gltf` or `.glb`: meshes, node transforms, metallic-roughness materials, skins and animations, mirrored into Flame's left-handed space |
+| `Showcase`, `GameScripts/PlayerScript` | `showcase.ns`, `scenes/` | the window, the options and the first-person camera; the five scenes, and in `scenes/common.ns` what they share |
+| | `scenes/lettering.ns` | Hangul syllables, Latin capitals and digits as strokes, for neon and painted signs |
+| | `scenes/people.ns` | Seoul's people: the characters, dressed, walking and standing |
+| | `flame/ltc.ns`, `fit-ltc.ns` | the rectangle lights' table (linearly transformed cosines), fitted to GGX |
+| | `fetch.ns` | downloads the alley's, Seoul's and the cove's assets from Poly Haven, and Seoul's people from Poly Pizza |
+
+## A frame
+
+The frame follows `DeferredRenderer::Render`:
+
+1. **Staging.** The camera, lights and shadow cascades go into one buffer per frame in flight, which the shaders
+   read through its address. The joint matrices of every rigged model go into another.
+2. **Shadows.** The sun has four cascades of variance shadow maps (depth and depth squared). Each cascade is
+   fitted to a sphere around its slice of the view, so its size doesn't change as the camera turns, and moved
+   in whole shadow-map texels, so it doesn't shimmer as the camera moves. The slices step between even and
+   geometric splits, which keeps more resolution near the camera. Flame splits the view evenly and fits a box,
+   which does neither. Depth is clamped rather than clipped, so the keep, 130 units tall, still casts its whole
+   shadow into a cascade whose box ends well below its top. Far off, coarser versions of the meshes stand in, and
+   in each cascade, versions whose cells are no wider than two of its texels. When the sun is down, the cascades
+   are only cleared.
+3. **G-buffer.** View-space normals, albedo, roughness/metallic/occlusion and emission are written for static and
+   GPU-skinned geometry. Materials with relief get parallax occlusion mapping. Where a mesh's tangents are
+   degenerate, the tangent frame is rebuilt from screen-space derivatives. Many of the meshes have such tangents,
+   and Flame's shader turns them into black pixels. Layered ground mixes three materials by the weights in its mesh
+   and by their height maps. Cut-out materials, such as leaves on cards, are drawn after the rest, with pipelines of
+   their own that discard where the alpha map is below half. Everything else keeps early depth testing.
+4. **Ambient occlusion** from depth and normals, blurred.
+5. **Lighting.** Flame's metallic/roughness BRDF lights the G-buffer for the sun, point and spot lights, into an HDR
+   image. Rectangle lights are integrated over linearly transformed cosines. Only the 64 nearest point lights and the
+   64 nearest rectangle lights whose reach is in view are passed in. Ambient light comes from the sky and the ground:
+   diffuse from the hemisphere a surface faces, and specular from the sky along the mirror direction. The specular
+   term uses the split-sum fit for its strength and is hidden where the ambient occlusion says the surroundings are
+   close. Fog is applied and the sky is drawn behind everything.
+6. **Reflections.** For smooth surfaces, the mirror ray is marched through the depth buffer. Where it meets
+   something on screen, what the lighting pass drew there replaces the sky the ambient term assumed.
+7. **Post-processing.** Bloom is downsampled over six levels and added back on the way up. The first level
+   averages by brightness (Karis), so a single bright pixel doesn't flicker. Exposure and the ACES filmic curve
+   then produce an sRGB image, and FXAA writes the result to the
+   window or to the image being saved.
+
+## Differences from Flame
+
+- **Stand-ins.** SSAO replaces HBAO+ (NVIDIA's library) and FXAA replaces SMAA. Each material is the same four maps
+  a `.flmt` holds, made from noise and one of fifteen patterns (`Surface` and `Pattern` in `flame/materials.ns`).
+  A level's materials are picked from the words in their names (brick, grass, gold, steel, wood, cloth...). Sponza's
+  level names only two materials, brick and grass, so the showcase gives its floors tiles.
+- **Added.** Screen-space reflections, which Flame has but leaves disabled. A time of day (`Daylight` in
+  `flame/scene.ns`) moves the sun and colors it and the sky, through dusk into night. There are flickering lights,
+  too. glTF models with JPEG textures (decoded by NightSummit's `std::image`, which can't read PNG yet), static
+  batching, and wet surfaces. Coarser meshes for distance and shadows, made by vertex clustering when a scene loads.
+  Layered ground, cut-out foliage, and draw distances for small things. Rectangle lights (linearly transformed
+  cosines, with the table fitted here) and bloom. Rigged and animated glTF characters, and walkers that follow
+  routes at the pace of their walk.
+- **Left out.** PhysX, the Ultralight UI, atmospheric scattering (a sky gradient takes its place), particles, the
+  editor and FlameEncoder.
+- **Fixed.** `DistributionGGX` in Flame's BRDF multiplied its numerator by `NdotH`, which darkens highlights; this
+  port uses `a²` alone. Point and spot lights fade to zero at their cutoff instead of ending in a visible ring.
+  Flame's CPU-side `Mat4 * Mat4` computes `(r·l)ᵀ`; the port uses the ordinary product, and converts where files
+  store matrices. Some animations store their keyframes out of order (cyborg's run 0, 128, 163, 81, 29...), and
+  the loader sorts them by time.
+- **The skinning convention**, worked out from the files: matrices are stored column by column, keyframes are
+  relative to the parent joint, bind poses are in model space, and a joint's skinning matrix is its model-space
+  pose times its inverse bind pose. Animation times are Blender frames, played at 24 per second.
+
+## The rigged models
+
+`dude`, `cyborg` and `dummy` animate cleanly, and the showcase uses them. `flame/animation.ns` has tests that skin
+`dude` and `idle` and check the mesh doesn't tear. `idle` skins cleanly too, but its clip barely leaves the bind
+pose, so it would stand in a T. The other rigs don't work in Flame's format either:
+
+- `spiderman`: its skeleton is in centimeters with z up, around a mesh 1.9 units tall with y up. The file was
+  exported without the armature's transform. `loadRiggedMesh` refuses it and says why.
+- `faller` is in centimeters too, 190 units across.
+- `untitled` and `taunt` stretch whichever way their matrices are read. A tenth of their edges change length by more
+  than 1% of the model's size (4% for `taunt`), against at most 0.4% for the four above. In motion they come
+  apart. `taunt`'s clip has cyborg's skeleton, but on cyborg's mesh it twists the body.
+- `test` weights vertices to joints that don't exist, which the loader reports.
+
+## Credits
+
+The alley's, Seoul's and the cove's models and textures are from [Poly Haven](https://polyhaven.com), released as
+CC0; the cove's are its "Smuggler's Cove" collection and three of its ground textures. They are not part of this
+repository: `fetch.ns` downloads them into `assets/`, which git ignores. Each asset is in a folder named after it,
+and Poly Haven's page for it is `https://polyhaven.com/a/<name>`.
+
+Seoul's people are characters from [Quaternius](https://quaternius.com)' Ultimate Modular Men and Women packs,
+downloaded from [Poly Pizza](https://poly.pizza) into `assets/people/`. All are CC0 but one: the woman in the suit
+is "Suit" by Quaternius ([poly.pizza/m/sOUciDsoVV](https://poly.pizza/m/sOUciDsoVV)), licensed under
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

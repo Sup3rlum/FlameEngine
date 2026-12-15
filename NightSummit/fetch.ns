@@ -1,0 +1,276 @@
+// fetch.ns - downloads the models and textures of the showcase's alley, cove and Seoul lane from Poly Haven
+// (polyhaven.com; every asset there is CC0, free to use for anything), and Seoul's passers-by (Quaternius' characters,
+// from Poly Pizza, poly.pizza) into assets/, where the showcase finds them:
+//     nsc fetch.ns --run              all three scenes' (about 1 GB)
+//     nsc fetch.ns --run cove         one scene's: alley (about 200 MB), cove (about 700 MB) or seoul (about 165 MB)
+// Run it again to finish an interrupted download: files already there at their full size are kept. Each asset gets a
+// folder of its own: assets/<name>/ holds a model's .gltf, .bin and textures/, or a texture set's four maps. Poly
+// Haven's API (api.polyhaven.com/files/<name>) says where each file is; curl fetches them. The characters are one
+// .glb each, in assets/people/.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::json;
+import std::fs;
+import std::path;
+import std::env;
+
+extern def system(command: int8*) -> int32;
+
+const HOST = "https://dl.polyhaven.org/file/ph-assets/";
+
+// A model (as glTF) or a texture set (as JPEGs), at a resolution: 1k, 2k or 4k; or a file from elsewhere, at `url`,
+// `size` bytes long, kept as assets/<name>.glb.
+struct Asset
+{
+    var name: String;
+    var resolution: String;
+    var model: bool;
+    var url: String;
+    var size: int64;
+}
+
+const PIZZA = "https://static.poly.pizza/";
+
+// A rigged character of Quaternius' (quaternius.com) from Poly Pizza, by its file's name there.
+def person(name: int8*, file: int8*, size: int64) -> Asset
+{
+    return Asset{String("people/") + name, String(""), true, String(PIZZA) + file + ".glb", size};
+}
+
+def model(name: int8*, resolution: int8* = "1k") -> Asset { return Asset{String(name), String(resolution), true}; }
+def texture(name: int8*, resolution: int8* = "2k") -> Asset { return Asset{String(name), String(resolution), false}; }
+
+// What the alley is made of: Poly Haven's "Hidden Alley" collection, a few things from its other sets, and the
+// textures of its ground. The big surfaces (the two facades, the ground) at 2k, the props at 1k.
+def alley() -> List<Asset>
+{
+    return [
+        model("modular_urban_apartments_facade", "2k"), model("modular_factory_facade", "2k"),
+        model("modular_fire_escape", "2k"), model("covered_car", "2k"),
+        model("modular_metal_gutter"), model("modular_airduct_circular_01"), model("street_lamp_01"),
+        model("street_lamp_02"), model("security_light"), model("exterior_aircon_unit"), model("metal_trash_can"),
+        model("barrel_stove"), model("concrete_road_barrier"), model("fire_hydrant"), model("water_manhole_cover"),
+        model("utility_box_02"), model("old_tyre"), model("rusted_wheel_rim_01"), model("boombox"),
+        model("spray_paint_bottles_02"), model("street_rat"), model("security_camera_01"), model("rollershutter_door"),
+        model("cardboard_box_01"), model("trashbag"), model("wooden_crate_02"), model("Barrel_02"),
+        texture("asphalt_02"), texture("concrete_pavement_02"), texture("cobblestone_floor_08"),
+    ];
+}
+
+// What the cove is made of: Poly Haven's "Smuggler's Cove" collection (its photoscanned cliffs and rocks, a fort, a
+// pier, ships and their cargo, plants) and the textures of its ground. What is big or near at 2k, small things at 1k.
+def cove() -> List<Asset>
+{
+    return [
+        model("coastal_cliff_01", "2k"), model("coastal_cliff_02", "2k"), model("coastal_cliff_04", "2k"),
+        model("coast_rocks_01", "2k"), model("coast_rocks_02", "2k"), model("coast_rocks_03", "2k"),
+        model("coast_line_01", "2k"), model("coast_line_02", "2k"), model("coast_land_rocks_02", "2k"),
+        model("coast_land_rocks_03", "2k"), model("coast_land_rocks_04", "2k"), model("modular_fort_01", "2k"),
+        model("modular_wooden_pier", "2k"), model("ship_pinnace", "2k"), model("dutch_ship_large_01", "2k"),
+        model("dutch_ship_medium", "2k"),
+        model("coast_rocks_05"), model("sand_rocks_small_01"), model("cannon_01"), model("wooden_barrels_01"),
+        model("wooden_crate_01"), model("wooden_crate_02"), model("wooden_bucket_01"), model("wooden_bucket_02"),
+        model("wooden_lantern_01"), model("treasure_chest"), model("anthurium_botany_01"),
+        model("calathea_orbifolia_01"), model("fern_02"), model("grass_bermuda_01"), model("pachira_aquatica_01"),
+        model("shrub_sorrel_01"),
+        texture("coast_sand_02"), texture("coast_sand_rocks_02"), texture("aerial_grass_rock"),
+    ];
+}
+
+// What the Seoul alley is made of, beside what it makes itself (its buildings, signs and lettering): Korean street
+// furniture and odds and ends from Poly Haven, and the textures of its tiled and clad facades and its wet asphalt.
+def seoul() -> List<Asset>
+{
+    return [
+        model("korean_public_payphone_01"), model("korean_fire_extinguisher_01"), model("plastic_crate_01"),
+        model("plastic_crate_02"), model("plastic_crate_03"), model("plastic_monobloc_chair_01"),
+        model("potted_plant_01"), model("potted_plant_02"), model("potted_plant_04"), model("utility_box_01"),
+        model("power_box_01"), model("exterior_aircon_unit"), model("metal_trash_can"), model("trashbag"),
+        model("cardboard_box_01"), model("security_camera_02"), model("water_manhole_cover"), model("WetFloorSign_01"),
+        model("industrial_caged_sconce"), model("pull_chain_light_socket"), model("Barrel_02"),
+        texture("long_white_tiles"), texture("square_tiled_wall"), texture("exterior_wall_cladding_02"),
+        texture("exterior_wall_cladding_03"), texture("rectangular_facade_tiles_02"), texture("white_plaster_02"),
+        texture("painted_metal_shutter"), texture("asphalt_04"), texture("concrete_pavement_02"),
+        texture("concrete_wall_008", "1k"),
+        // the passers-by: Quaternius' "Ultimate Modular Men" and "Women" packs, CC0 but for woman_suit (CC-BY 3.0:
+        // "Suit" by Quaternius, poly.pizza/m/sOUciDsoVV)
+        person("man_casual", "90a9e2d4-053f-42f1-99a2-8f5e1180ea7f", 1430660L),
+        person("man_hoodie", "bcd66ec5-5e81-4901-a222-47abc875fe2a", 1456760L),
+        person("man_business", "e599abbe-7d73-488c-9d7e-3ead281e705c", 1529248L),
+        person("man_worker", "3a5f3056-ffe6-42eb-bd52-122afcbd22b2", 1344928L),
+        person("man_punk", "e56f23b5-3270-406f-8924-f77cad980c43", 1374172L),
+        person("woman_formal", "46d6db5a-3c9f-4238-8cdf-8eb7194498dc", 1491780L),
+        person("woman_casual", "ba7a1955-ea51-4cb9-a561-188bdef0a6c7", 1530616L),
+        person("woman_punk", "1d368679-1d9a-4d5c-9095-877144b02d00", 1474996L),
+        person("woman_suit", "1bd7759c-ab76-4178-8fe6-7706dffa7d5f", 1537776L),
+    ];
+}
+
+// The assets of the scenes named (all of them, if none is), each once.
+def assets(scenes: const List<String>&) -> Result<List<Asset>>
+{
+    var out: List<Asset>;
+    var names: List<String>;
+    for (scene in scenes.len() > 0L ? scenes : [String("alley"), String("cove"), String("seoul")])
+    {
+        if (scene != "alley" && scene != "cove" && scene != "seoul")
+        {
+            eprint(f"fetch: there's no scene called '{scene}' (alley, cove or seoul)");
+            return Error("an unknown scene");
+        }
+        for (a in scene == "alley" ? alley() : scene == "cove" ? cove() : seoul())
+        {
+            if (names.contains(a.name)) { continue; }
+            names.append(a.name.copy());
+            out.append(a);
+        }
+    }
+    return out;
+}
+
+// Only what Poly Haven's file names use, so nothing in a URL or path can mean anything else to the shell or the
+// file system (no quotes, spaces, '..').
+def plain(s: const String&) -> bool
+{
+    if (s.len() == 0L || s.contains("..")) { return false; }
+    for (c in s)
+    {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+                 c == '.' || c == '/';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+// Downloads url to file, unless the file is there with the size expected (any size, when that is 0).
+def download(url: const String&, file: const String&, size: int64) -> Result<bool>
+{
+    if (!url.startsWith("https://") || !plain(url[8:]) || !plain(file) || file.startsWith("/"))
+    {
+        eprint(f"fetch: refusing {url} -> {file}");
+        return Error("an unexpected URL or file name");
+    }
+    if (fs::isFile(file) && (size == 0L || (fs::size(file).valueOr(-1L)) == size)) { return false; }
+    attempt fs::makeDirs(path::parent(file)) else "making a folder";
+    let partial = file + ".part";
+    let command = f"curl -sfL --retry 3 -o '{partial}' '{url}'";
+    if (system(command.cstr()) != 0)
+    {
+        eprint(f"fetch: curl failed on {url}");
+        return Error("a download failed");
+    }
+    attempt fs::rename(partial, file) else "keeping a download";
+    return true;
+}
+
+// The files of an asset at its resolution, as (where it goes, its URL, its size).
+def filesOf(a: const Asset&, index: const Json&) -> Result<List<(String, String, int64)>>
+{
+    var out: List<(String, String, int64)>;
+    let folder = f"assets/{a.name}";
+    if (a.model)
+    {
+        let entry = index.lookup("gltf");
+        if (entry == null || (*entry).lookup(a.resolution) == null) { return Error("no glTF at that resolution"); }
+        let gltf = (*entry)[a.resolution]["gltf"];
+        out.append((f"{folder}/{a.name}.gltf", attempt gltf.getString("url"), attempt gltf.getInt64("size")));
+        for (m in gltf["include"].members())
+        {
+            if (!plain(m.key) || m.key.startsWith("/"))
+            {
+                eprint(f"fetch: refusing the file name '{m.key}'");
+                return Error("an unexpected file name");
+            }
+            out.append((f"{folder}/{m.key}", attempt m.value.getString("url"), attempt m.value.getInt64("size")));
+        }
+        // a plant's alpha map (where its leaves are on their cards), which the glTF leaves out: beside its color
+        let alpha = index.lookup("Alpha");
+        if (alpha != null && (*alpha).lookup(a.resolution) != null && (*alpha)[a.resolution].lookup("jpg") != null)
+        {
+            let jpg = (*alpha)[a.resolution]["jpg"];
+            out.append((f"{folder}/textures/{a.name}_alpha_{a.resolution}.jpg", attempt jpg.getString("url"),
+                        attempt jpg.getInt64("size")));
+        }
+        return out;
+    }
+    // a texture set: color, normals (OpenGL's convention), ambient occlusion/roughness/metal, and height
+    for (key, short in [("Diffuse", "diff"), ("nor_gl", "nor_gl"), ("arm", "arm"), ("Displacement", "disp")])
+    {
+        let entry = index.lookup(key);
+        if (entry == null || (*entry).lookup(a.resolution) == null) { return Error("a texture map is missing"); }
+        let jpg = (*entry)[a.resolution]["jpg"];
+        out.append((f"{folder}/{a.name}_{short}_{a.resolution}.jpg", attempt jpg.getString("url"),
+                    attempt jpg.getInt64("size")));
+    }
+    return out;
+}
+
+// Fetches an asset's files (those not there yet), adding to the counts: files downloaded, their bytes, files kept.
+def fetch(a: const Asset&, counts: (int64, int64, int64)&) -> Result<void>
+{
+    if (a.url.len() > 0L)
+    {
+        if (!a.url.startsWith(PIZZA))
+        {
+            eprint(f"fetch: refusing {a.url}, which isn't on Poly Pizza's download server");
+            return Error("an unexpected URL");
+        }
+        let file = f"assets/{a.name}.glb";
+        if (attempt download(a.url, file, a.size))
+        {
+            counts.0 += 1L;
+            counts.1 += a.size;
+            print(f"{a.name}: downloaded");
+        }
+        else { counts.2 += 1L; }
+        if (fs::size(file).valueOr(-1L) != a.size)
+        {
+            eprint(f"fetch: {file} isn't the {a.size} bytes expected");
+            return Error("a download of the wrong size");
+        }
+        return;
+    }
+    let indexFile = f"assets/.index/{a.name}.json";
+    let _ = attempt download(f"https://api.polyhaven.com/files/{a.name}", indexFile, 0L) else "the asset index";
+    let index = attempt json::parse(attempt readFile(indexFile)) else "the asset index";
+    let files = attempt filesOf(a, index);
+    var got = 0L;
+    for (file, url, size in files)
+    {
+        if (!url.startsWith(HOST))
+        {
+            eprint(f"fetch: refusing {url}, which isn't on Poly Haven's download server");
+            return Error("an unexpected URL");
+        }
+        if (attempt download(url, file, size))
+        {
+            got++;
+            counts.1 += size;
+        }
+        else { counts.2 += 1L; }
+    }
+    counts.0 += got;
+    print(f"{a.name} ({a.resolution}): {files.len()} files" + (got > 0L ? f", {got} downloaded" : ""));
+    return;
+}
+
+def main() -> Result<void>
+{
+    var counts = (0L, 0L, 0L);
+    for (a in attempt assets(env::args()))
+    {
+        match fetch(a, counts)
+        {
+            ok => {}
+            error e =>
+            {
+                eprint(f"fetch: {a.name}: {e.message}");
+                return Error("a download failed");
+            }
+        }
+    }
+    print(f"{counts.0} files downloaded ({counts.1 / 1000000L} MB), {counts.2} already there");
+    return;
+}

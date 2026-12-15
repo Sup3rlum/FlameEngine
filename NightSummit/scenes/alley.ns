@@ -1,0 +1,625 @@
+// scenes::alley - a back alley between a brick factory and a row of apartments, toward the end of the day, built from
+// Poly Haven's "Hidden Alley" models and textures (CC0; `nsc fetch.ns --run` downloads them into assets/): the two
+// facades put together from their modular kits, a fire escape, gutters and ducts on the walls, street lamps and
+// security lights, a fire in a barrel stove, a covered car, trash cans and crates, on wet cobbles between concrete
+// sidewalks. Everything that doesn't move is merged into a mesh per material (Batches).
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::renderer;
+import flame::gltf;
+import scenes::common;
+
+const ALLEY_WIDTH = 8.0f;       // between the two facades' walls
+const ALLEY_LENGTH = 36.0f;     // twelve 3 m columns
+const CURB = 0.14f;             // the sidewalks' height
+const SIDEWALK = 1.3f;          // and width
+
+const APARTMENTS = "modular_urban_apartments_facade";
+const FACTORY = "modular_factory_facade";
+
+def alleyViews() -> List<View>
+{
+    return [View{Vec3{0.6f, 1.7f, -4.0f}, radians(2.0f), radians(2.0f), 1.1f},        // down the alley
+            View{Vec3{2.4f, 1.7f, 8.5f}, radians(-28.0f), radians(16.0f), 1.0f},      // the fire escape and the stove
+            View{Vec3{-2.4f, 1.5f, 27.0f}, radians(110.0f), radians(6.0f), 1.0f},     // the factory's loading doors
+            View{Vec3{0.0f, 14.0f, -8.0f}, radians(0.0f), radians(-30.0f), 1.0f},     // from above the street
+            View{Vec3{1.0f, 0.5f, 20.0f}, radians(180.0f), radians(-4.0f), 1.0f}];    // low, back toward the street
+}
+
+// ---- materials
+
+// Light from inside a window, and from a bulb (linear colors).
+def indoors() -> Vec3 { return Vec3{1.0f, 0.62f, 0.3f}; }
+def bulb() -> Vec3 { return Vec3{1.0f, 0.8f, 0.55f}; }
+
+def isGlass(s: const MaterialSource&) -> bool { return s.blend || s.name.contains("glass"); }
+
+// How material `index` of model `model` is drawn: as it comes, or lit from behind (a window's glass), or glowing
+// (bulbs, and the glass round them).
+def recipeOf(models: const Models&, model: int64, index: int64, lit: bool, lamp: bool) -> Recipe
+{
+    let source = models.models[model].materials[index];
+    var r = Recipe{key: f"{models.names[model]}/{index}", source: source};
+    if (lit && isGlass(source))
+    {
+        r.key = r.key + " lit";
+        r.glow = indoors();
+        r.glowStrength = 0.6f;
+    }
+    if (lamp && (source.name.endsWith("_bulb") || isGlass(source)))
+    {
+        r.key = r.key + " glowing";
+        r.glow = bulb();
+        r.glowStrength = source.name.endsWith("_bulb") ? 12.0f : 5.0f;
+    }
+    return r;
+}
+
+// A texture set on the ground (how often it repeats is the geometry's: see addFace), wet or not, its relief
+// `parallax` deep.
+def ground(set: const String&, wet: float32, parallax: float32) -> Recipe
+{
+    return Recipe{key: set + (wet > 0.0f ? " wet" : ""), set: set, parallax: parallax, wet: wet};
+}
+
+// ---- models
+
+// The whole of a model (every part), placed by `at`.
+def addModel(b: Batches&, models: Models&, name: const String&, at: const Mat4&, lamp: bool = false,
+             shadows: bool = true) -> Result<void>
+{
+    let m = attempt models.load(name);
+    for (p in models.models[m].parts)
+    {
+        if (p.material < 0L) { continue; }
+        b.add(recipeOf(models, m, p.material, false, lamp), p.mesh, at, shadows);
+    }
+    return;
+}
+
+// The parts of a model whose node is called `node`, placed by `at` (from their own node's origin).
+def addNode(b: Batches&, models: Models&, name: const String&, node: const String&, at: const Mat4&,
+            lamp: bool = false) -> Result<void>
+{
+    let m = attempt models.load(name);
+    let found = models.models[m].named(node);
+    if (found.len() == 0L)
+    {
+        eprint(f"flame: no part called '{node}' in {name}");
+        return Error("a model has no part of that name");
+    }
+    for (i in found)
+    {
+        let p = models.models[m].parts[i];
+        if (p.material < 0L) { continue; }
+        b.add(recipeOf(models, m, p.material, false, lamp), p.mesh, at * Mat4::translate(-p.origin));
+    }
+    return;
+}
+
+// ---- facades
+
+// A facade built from one of the modular kits, whose pieces each span x from -width to 0 from their node's origin,
+// face -z (in the engine's space) from a wall at z = 0, and share their origin with the window or door in them.
+// Seen from in front, the facade starts at `origin` (its left end, at the foot of the wall) and runs right, turned
+// `yaw` about y (0: facing -z).
+struct Facade
+{
+    var kit: int64;
+    var origin: Vec3;
+    var yaw: float32;
+
+    def frame() -> Mat4 { return Mat4::translate(origin) * Mat4::rotate(Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw)); }
+}
+
+// The piece called `piece` (and whatever shares its place: its window or door) `x` meters along the facade and `y`
+// up, `width` wide; its glass lit from inside, if `lit`. A mirrored piece is turned left for right (a corner piece,
+// which turns the corner at its left end, then turns it at its right).
+def addPiece(b: Batches&, models: const Models&, f: const Facade&, piece: const String&, x: float32, y: float32,
+             width: float32, lit: bool = false, mirrored: bool = false) -> Result<void>
+{
+    let kit = models.models[f.kit];
+    let found = kit.named(piece);
+    if (found.len() == 0L)
+    {
+        eprint(f"flame: no piece called '{piece}' in {models.names[f.kit]}");
+        return Error("a facade piece isn't in its kit");
+    }
+    let origin = kit.parts[found[0]].origin;
+    var at = f.frame() * Mat4::translate(Vec3{x + width, y, 0.0f}) * Mat4::translate(-origin);
+    if (mirrored)
+    {
+        at = f.frame() * Mat4::translate(Vec3{x, y, 0.0f}) * Mat4::scale(Vec3{-1.0f, 1.0f, 1.0f}) * Mat4::translate(-origin);
+    }
+    for (p in kit.parts)
+    {
+        if (p.material < 0L || !nearv(p.origin, origin)) { continue; }
+        b.add(recipeOf(models, f.kit, p.material, lit, false), p.mesh, at);
+    }
+    return;
+}
+
+// The pieces a kit's buildings are trimmed with: a plain wall, the base and dado along the foot, a band between the
+// floors and the crown on top, and the same round a corner.
+struct Trim
+{
+    var plain: String;
+    var base: String;
+    var dado: String;
+    var band: String;
+    var crown: String;
+    var cornerWall: String;
+    var cornerBase: String;
+    var cornerDado: String;
+    var cornerBand: String;
+    var cornerCrown: String;
+    var bandAt: float32;                // where the band goes, from a floor's foot
+    var baseDepth: float32;             // how far down the base starts (most of it under the sidewalk)
+}
+
+def apartmentTrim() -> Trim
+{
+    return Trim{"wall_standard_standard_01", "base_standard_01", "dado_standard_standard_01", "cornice_standard_standard_01",
+                "crown_standard_standard_01", "wall_standard_corner_large_01", "base_corner_large_01",
+                "dado_standard_corner_large_01", "cornice_standard_corner_large_01", "crown_standard_corner_large_01",
+                -0.1f, 0.55f};
+}
+
+def factoryTrim() -> Trim
+{
+    return Trim{"wall_standard_standard_01", "base_standard_standard_01", "dado_standard_standard_01",
+                "cornice02_standard_standard_01", "crown_standard_standard_01", "wall_standard_corner_large_01",
+                "base_standard_corner_large_01", "dado_standard_corner_large_01", "cornice02_standard_corner_large_01",
+                "crown_standard_corner_large_01", -0.08f, 0.55f};
+}
+
+// A building's front: its ground floor's walls (and doors) from the left with their widths, the walls of the floors
+// above per 3 m column ("" for a plain wall), and whether it turns the corner at either end (the end columns are
+// then the kit's corner pieces, 3 m along the front and 3 m back).
+struct Building
+{
+    var facade: Facade;
+    var trim: Trim;
+    var ground: List<(String, float32)>;
+    var upper: List<List<String>>;      // per column, from the first floor up
+    var lit: float32;                   // the share of windows lit from inside
+    var seed: int64;
+    var leftCorner: bool;
+    var rightCorner: bool;
+
+    def columns() -> int64 { return upper.len(); }
+    def floors() -> int64 { return upper.len() > 0L ? upper[0].len() + 1L : 1L; }
+}
+
+def addBuilding(b: Batches&, models: const Models&, bd: const Building&) -> Result<void>
+{
+    let f = bd.facade;
+    let t = bd.trim;
+    let n = bd.columns();
+    let top = 3.0f * bd.floors() as float32;
+    // the ground floor: each wall, and the dado under it (a door's own, if its kit has one)
+    var x = 0.0f;
+    for (wall, width in bd.ground)
+    {
+        let column = (x / 3.0f + 0.5f) as int64;
+        let corner = (bd.leftCorner && column == 0L) || (bd.rightCorner && column == n - 1L);
+        if (corner)
+        {
+            attempt addPiece(b, models, f, t.cornerWall, x, 0.0f, 3.0f, false, column > 0L);
+            attempt addPiece(b, models, f, t.cornerDado, x, 0.0f, 3.0f, false, column > 0L);
+            x += width;
+            continue;
+        }
+        attempt addPiece(b, models, f, wall, x, 0.0f, width);
+        let dado = "dado" + wall.substring(4L, wall.len() - 4L);
+        if (wall != t.plain && models.models[f.kit].named(dado).len() > 0L) { attempt addPiece(b, models, f, dado, x, 0.0f, width); }
+        else
+        {
+            for (k in Range((width / 3.0f + 0.5f) as int64)) { attempt addPiece(b, models, f, t.dado, x + 3.0f * k as float32, 0.0f, 3.0f); }
+        }
+        x += width;
+    }
+    // per column: the base, the floors above, the bands between them and the crown
+    for (c in Range(n))
+    {
+        let at = 3.0f * c as float32;
+        let corner = (bd.leftCorner && c == 0L) || (bd.rightCorner && c == n - 1L);
+        let mirror = c > 0L;
+        for (fl, wall in enumerate(bd.upper[c]))
+        {
+            let y = 3.0f * (fl + 1L) as float32;
+            if (corner) { attempt addPiece(b, models, f, t.cornerWall, at, y, 3.0f, false, mirror); }
+            else if (wall.len() == 0L) { attempt addPiece(b, models, f, t.plain, at, y, 3.0f); }
+            else { attempt addPiece(b, models, f, wall, at, y, 3.0f, litAt(bd.seed, c, fl, bd.lit)); }
+            attempt addPiece(b, models, f, corner ? t.cornerBand : t.band, at, y + t.bandAt, 3.0f, false, corner && mirror);
+        }
+        attempt addPiece(b, models, f, corner ? t.cornerBase : t.base, at, -t.baseDepth, 3.0f, false, corner && mirror);
+        attempt addPiece(b, models, f, corner ? t.cornerCrown : t.crown, at, top, 3.0f, false, corner && mirror);
+    }
+    return;
+}
+
+// A pseudo-random choice, the same every run: is window (column, floor) of building `seed` lit?
+def litAt(seed: int64, column: int64, floor: int64, share: float32) -> bool
+{
+    return hash2(column, floor, seed) < share;
+}
+
+// `columns` columns of `floors` floors above the ground, each column's walls `kinds[c % kinds.len()]` followed by
+// the floor's style suffix (styles[floor], the last one repeated).
+def uppers(columns: int64, floors: int64, kinds: const List<String>&, styles: const List<String>&) -> List<List<String>>
+{
+    var out: List<List<String>>;
+    for (c in Range(columns))
+    {
+        var walls: List<String>;
+        let kind = kinds[c % kinds.len()];
+        for (fl in Range(floors))
+        {
+            walls.append(kind.len() == 0L ? String("") : kind + styles[fl < styles.len() ? fl : styles.len() - 1L]);
+        }
+        out.append(walls);
+    }
+    return out;
+}
+
+def plainGround(columns: int64, plain: const String&) -> List<(String, float32)>
+{
+    var out: List<(String, float32)>;
+    for (c in Range(columns)) { out.append((plain.copy(), 3.0f)); }
+    return out;
+}
+
+// The apartments along the alley's west side, facing east, turning the corner onto the street: five floors, three
+// doors on the ground floor, windows of three sizes above, and balcony doors onto the fire escape.
+def westBuilding(kit: int64) -> Building
+{
+    let styles = [String("01"), String("02"), String("02"), String("03")];
+    var bd = Building{Facade{kit, Vec3{-ALLEY_WIDTH * 0.5f, 0.0f, 0.0f}, -PI * 0.5f}, apartmentTrim()};
+    bd.upper = uppers(12L, 4L, [String("wall_window_centered_double_"), String("wall_window_centered_small_"),
+                                String("wall_window_centered_large_"), String("wall_window_centered_small_")], styles);
+    // behind the fire escape: doors onto its landings
+    for (c in [4L, 5L])
+    {
+        bd.upper[c] = [String("wall_door_window_small_01"), String("wall_door_window_small_05"), String("wall_door_window_small_05"),
+                       String("wall_door_window_small_09")];
+    }
+    bd.ground = plainGround(12L, bd.trim.plain);
+    bd.ground[2] = (String("wall_door_centered_small_02"), 3.0f);
+    bd.ground[7] = (String("wall_door_offset_small_01"), 3.0f);
+    bd.ground[10] = (String("wall_door_centered_small_01"), 3.0f);
+    bd.lit = 0.3f;
+    bd.seed = 31L;
+    bd.leftCorner = true;
+    bd.rightCorner = true;
+    return bd;
+}
+
+// The factory along the east side, facing west: six floors of brick, a garage and loading doors on the ground
+// floor, tall windows above. (It runs from the far end of the alley toward the street.)
+def eastBuilding(kit: int64) -> Building
+{
+    let styles = [String("01"), String("02"), String("03"), String("04"), String("05")];
+    var bd = Building{Facade{kit, Vec3{ALLEY_WIDTH * 0.5f, 0.0f, ALLEY_LENGTH}, PI * 0.5f}, factoryTrim()};
+    bd.upper = uppers(12L, 5L, [String("wall_window_tall_large_"), String("wall_window_centered_medium_"),
+                                String("wall_window_centered_large_"), String("wall_window_centered_medium_")], styles);
+    bd.ground = [(String("wall_standard_standard_01"), 3.0f), (String("wall_door_garage_double_01"), 9.0f),
+                 (String("wall_door_recessed_small_01"), 3.0f), (String("wall_standard_standard_01"), 3.0f),
+                 (String("wall_door_garage_door_01"), 6.0f), (String("wall_door_centered_large_01"), 3.0f),
+                 (String("wall_standard_standard_01"), 3.0f), (String("wall_door_centered_small_01"), 3.0f),
+                 (String("wall_standard_standard_01"), 3.0f)];
+    bd.lit = 0.22f;
+    bd.seed = 57L;
+    bd.leftCorner = true;
+    bd.rightCorner = true;
+    return bd;
+}
+
+// Across the street at the alley's far end, facing it: more apartments, four floors.
+def farBuilding(kit: int64) -> Building
+{
+    let styles = [String("01"), String("02"), String("03")];
+    let columns = 16L;
+    var bd = Building{Facade{kit, Vec3{-3.0f * columns as float32 * 0.5f, 0.0f, ALLEY_LENGTH + 14.0f}, 0.0f}, apartmentTrim()};
+    bd.upper = uppers(columns, 3L, [String("wall_window_centered_large_"), String("wall_window_centered_small_"),
+                                    String("wall_window_centered_double_"), String("")], styles);
+    bd.ground = plainGround(columns, bd.trim.plain);
+    bd.ground[5] = (String("wall_door_centered_large_01"), 3.0f);
+    bd.ground[10] = (String("wall_door_centered_small_01"), 3.0f);
+    bd.lit = 0.35f;
+    bd.seed = 77L;
+    return bd;
+}
+
+// Across the street at the alley's near end, facing it: a low brick block of workshops, two floors (any taller and
+// it would shade the alley from the afternoon sun).
+def nearBuilding(kit: int64) -> Building
+{
+    let styles = [String("01"), String("02"), String("03")];
+    let columns = 16L;
+    var bd = Building{Facade{kit, Vec3{3.0f * columns as float32 * 0.5f, 0.0f, -14.0f}, PI}, factoryTrim()};
+    bd.upper = uppers(columns, 1L, [String("wall_window_centered_double_0"), String("wall_window_offset_small_0"),
+                                    String("wall_window_centered_small_0"), String("")], [String("1")]);
+    bd.ground = [(String("wall_standard_standard_01"), 3.0f), (String("wall_door_garage_double_01"), 9.0f),
+                 (String("wall_standard_standard_01"), 3.0f), (String("wall_door_recessed_large_01"), 3.0f),
+                 (String("wall_standard_standard_01"), 3.0f), (String("wall_door_garage_door_01"), 6.0f),
+                 (String("wall_standard_standard_01"), 3.0f), (String("wall_door_centered_small_01"), 3.0f),
+                 (String("wall_door_garage_centered_01"), 6.0f), (String("wall_standard_standard_01"), 3.0f),
+                 (String("wall_standard_standard_01"), 3.0f), (String("wall_standard_standard_01"), 3.0f)];
+    bd.lit = 0.3f;
+    bd.seed = 91L;
+    return bd;
+}
+
+// The buildings' roofs: flat, just under their crowns' parapets.
+def addRoofs(b: Batches&) -> Result<void>
+{
+    let half = ALLEY_WIDTH * 0.5f;
+    var roofs: MeshData;
+    addFace(roofs, Vec3{-half - 3.0f, 14.9f, ALLEY_LENGTH}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 3.0f, ALLEY_LENGTH, 3.0f);
+    addFace(roofs, Vec3{half, 17.9f, ALLEY_LENGTH}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 3.0f, ALLEY_LENGTH, 3.0f);
+    b.add(ground("concrete_pavement_02", 0.0f, 0.0f), roofs, Mat4::identity(), false);
+    return;
+}
+
+def addAlleyFacades(b: Batches&, models: Models&) -> Result<void>
+{
+    let apartments = attempt models.load(APARTMENTS);
+    let factory = attempt models.load(FACTORY);
+    attempt addBuilding(b, models, westBuilding(apartments));
+    attempt addBuilding(b, models, eastBuilding(factory));
+    attempt addBuilding(b, models, farBuilding(apartments));
+    attempt addBuilding(b, models, nearBuilding(factory));
+    return;
+}
+
+// ---- the ground
+
+def addGround(b: Batches&) -> Result<void>
+{
+    let half = ALLEY_WIDTH * 0.5f;
+    // cobbles between the sidewalks
+    var cobbles: MeshData;
+    addFace(cobbles, Vec3{-half + SIDEWALK, 0.0f, ALLEY_LENGTH}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f},
+            ALLEY_WIDTH - 2.0f * SIDEWALK, ALLEY_LENGTH, 2.0f);
+    b.add(ground("cobblestone_floor_08", 0.8f, 0.04f), cobbles, Mat4::identity());
+    // the sidewalks, a curb's height up
+    var walks: MeshData;
+    addSlab(walks, Vec3{-half - 0.5f, -0.5f, 0.0f}, Vec3{-half + SIDEWALK, CURB, ALLEY_LENGTH}, 2.5f);
+    addSlab(walks, Vec3{half - SIDEWALK, -0.5f, 0.0f}, Vec3{half + 0.5f, CURB, ALLEY_LENGTH}, 2.5f);
+    b.add(ground("concrete_pavement_02", 0.5f, 0.015f), walks, Mat4::identity());
+    // the streets across both ends
+    var street: MeshData;
+    addFace(street, Vec3{-40.0f, 0.0f, 0.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 80.0f, 14.0f, 3.0f);
+    addFace(street, Vec3{-40.0f, 0.0f, ALLEY_LENGTH + 14.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 80.0f, 14.0f, 3.0f);
+    // and round about, a little lower, to the horizon
+    addFace(street, Vec3{-150.0f, -0.03f, 150.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 300.0f, 300.0f, 3.0f);
+    b.add(ground("asphalt_02", 0.6f, 0.01f), street, Mat4::identity());
+    return;
+}
+
+// ---- props
+
+// A place on a facade's wall: `x` along it, `y` up, `out` in front of it, turned `yaw` about the vertical. A prop's
+// front (-z, as Poly Haven's models face) then faces out from the wall.
+def onWall(f: const Facade&, x: float32, y: float32, out: float32 = 0.0f, yaw: float32 = 0.0f) -> Mat4
+{
+    return f.frame() * Mat4::translate(Vec3{x, y, -out}) * Mat4::rotate(Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw));
+}
+
+// A fire escape up a wall (`at`: its frame, the wall at z = 0 and the escape in front, toward -z): a landing at each
+// of `levels` (each with its railing, the lowest on brackets), stairs from each to the next, and a ladder down from
+// the lowest to above the reach of the street.
+def addFireEscape(b: Batches&, models: Models&, at: const Mat4&, levels: const List<float32>&) -> Result<void>
+{
+    let kit = "modular_fire_escape";
+    let stairs = attempt nodeBounds(models, kit, "modular_fire_escape_stairs");
+    for (i, y in enumerate(levels))
+    {
+        let deck = i == 0L ? "modular_fire_escape_platform_bottom" : "modular_fire_escape_platform_middle";
+        let rail = i == 0L ? "modular_fire_escape_railing_bottom" : "modular_fire_escape_railing_middle";
+        let d = attempt nodeBounds(models, kit, deck);
+        let r = attempt nodeBounds(models, kit, rail);
+        // the deck's top at the level, its back against the wall; the railing standing on it
+        attempt addNode(b, models, kit, deck, at * Mat4::translate(Vec3{0.0f, y - d.hi.y, -d.hi.z}));
+        attempt addNode(b, models, kit, rail, at * Mat4::translate(Vec3{0.0f, y - r.lo.y, -d.hi.z + (d.hi.z - r.hi.z)}));
+        if (i + 1L < levels.len())
+        {
+            // stairs from this landing up to the next (made as tall as a floor)
+            let rise = levels[i + 1L] - y;
+            let scale = rise / stairs.size().y;
+            let s = at * Mat4::translate(Vec3{0.3f, y, -0.05f}) * Mat4::scale(Vec3{1.0f, scale, 1.0f}) *
+                    Mat4::translate(Vec3{0.0f, -stairs.lo.y, -stairs.hi.z});
+            attempt addNode(b, models, kit, "modular_fire_escape_stairs", s);
+        }
+    }
+    // the drop ladder, folded up: from the lowest landing's railing down to 2.2 m above the ground
+    let ladder = attempt nodeBounds(models, kit, "modular_fire_escape_ladder_bottom");
+    let top = levels[0] + 1.0f;
+    let scale = (top - 2.2f) / ladder.size().y;
+    let l = at * Mat4::translate(Vec3{2.05f, 2.2f, -0.75f}) * Mat4::scale(Vec3{1.0f, scale, 1.0f}) *
+            Mat4::translate(Vec3{-ladder.center().x, -ladder.lo.y, -ladder.center().z});
+    attempt addNode(b, models, kit, "modular_fire_escape_ladder_bottom", l);
+    return;
+}
+
+// A drainpipe down a wall from its gutter: 1 m sections from the top to the outlet above the sidewalk.
+def addDrainpipe(b: Batches&, models: Models&, f: const Facade&, x: float32, top: float32) -> Result<void>
+{
+    let kit = "modular_metal_gutter";
+    for (k in Range((top - 0.6f) as int64))
+    {
+        attempt addNode(b, models, kit, "modular_metal_gutter_section", onWall(f, x, 0.6f + k as float32, 0.12f));
+    }
+    attempt addNode(b, models, kit, "modular_metal_gutter_outlet", onWall(f, x, 0.6f, 0.12f, PI));
+    for (k in Range(3L))
+    {
+        attempt addNode(b, models, kit, "modular_metal_gutter_coupler", onWall(f, x, 2.5f + 4.0f * k as float32, 0.12f));
+    }
+    return;
+}
+
+// A duct along a wall, `pieces` of 1.4 m from `x` to the left, a fan at its end.
+def addDuct(b: Batches&, models: Models&, f: const Facade&, x: float32, y: float32, pieces: int64) -> Result<void>
+{
+    let kit = "modular_airduct_circular_01";
+    let along = attempt nodeBounds(models, kit, "modular_airduct_circular_triple");
+    let length = along.size().z;
+    for (k in Range(pieces))
+    {
+        // a piece runs along its -z: turned a quarter, along the wall
+        attempt addNode(b, models, kit, "modular_airduct_circular_triple",
+                        onWall(f, x - length * k as float32, y, 0.3f, PI * 0.5f) * Mat4::translate(Vec3{0.0f, 0.0f, -along.lo.z}));
+        attempt addNode(b, models, kit, "modular_airduct_circular_brace", onWall(f, x - length * k as float32 - 0.7f, y - 0.5f, 0.3f));
+    }
+    attempt addNode(b, models, kit, "modular_airduct_circular_fan", onWall(f, x - length * pieces as float32, y, 0.3f, -PI * 0.5f));
+    return;
+}
+
+// A lamp's light: a spot from `at` aimed at `aimAt`, `aperture` wide, and a weak point light round the lamp itself,
+// which lights the wall it's on and what's near.
+def addLamp(scene: Scene&, name: const String&, at: Vec3, aimAt: Vec3, color: Vec3, intensity: float32, aperture: float32)
+{
+    scene.world.spawn(Spot{Name{name}, aim(at, aimAt), SpotLight{color, intensity, 1.5f, aperture, 0.75f}});
+    scene.world.spawn(Lamp{Name{name + " glow"}, Transform::at(at), PointLight{color, 1.2f, 0.6f}});
+}
+
+def addProps(scene: Scene&, r: Renderer&, lib: Library&, b: Batches&, models: Models&) -> Result<void>
+{
+    let apartments = attempt models.load(APARTMENTS);
+    let factory = attempt models.load(FACTORY);
+    let west = westBuilding(apartments).facade;
+    let east = eastBuilding(factory).facade;
+    let half = ALLEY_WIDTH * 0.5f;
+    let warm = Vec3{1.0f, 0.72f, 0.42f};
+    let sodium = Vec3{1.0f, 0.6f, 0.28f};
+    let cool = Vec3{0.85f, 0.92f, 1.0f};
+
+    // ---- the west side: the apartments' back doors, the fire escape, the bins
+    attempt addFireEscape(b, models, onWall(west, 15.0f, 0.0f), [3.0f, 6.0f, 9.0f, 12.0f]);
+    attempt addDrainpipe(b, models, west, 21.0f, 15.0f);
+    attempt addDrainpipe(b, models, west, 3.2f, 15.0f);
+    // a lamp over each door, shining down on its step
+    for (x in [7.5f, 22.5f, 31.5f])
+    {
+        attempt addModel(b, models, "street_lamp_02", onWall(west, x, 2.75f), true);
+        let bulb = xyz(onWall(west, x, 3.45f, 0.65f).column(3L));
+        addLamp(scene, "door lamp", bulb, bulb + Vec3{2.2f, -3.4f, 0.0f}, warm, 26.0f, 0.55f);
+    }
+    // bins and rubbish by the first door
+    attempt addNode(b, models, "metal_trash_can", "metal_trash_can", onWall(west, 9.4f, CURB, 0.45f, 0.3f));
+    attempt addNode(b, models, "metal_trash_can", "metal_trash_can_lid", onWall(west, 9.4f, CURB + 0.91f, 0.45f, 0.3f) * Mat4::rotate(Quat::axisAngle(Vec3{0.0f, 0.0f, 1.0f}, -1.3f)));
+    attempt addNode(b, models, "metal_trash_can", "metal_trash_can_rust", onWall(west, 10.15f, CURB, 0.42f, 1.1f));
+    attempt addNode(b, models, "metal_trash_can", "metal_trash_can_rust_lid", onWall(west, 10.15f, CURB + 0.91f, 0.42f, 1.1f) * Mat4::rotate(Quat::axisAngle(Vec3{0.0f, 0.0f, 1.0f}, -1.3f)));
+    attempt addModel(b, models, "trashbag", onWall(west, 10.9f, CURB, 0.4f, 0.4f));
+    attempt addModel(b, models, "trashbag", onWall(west, 11.35f, CURB, 0.75f, 2.0f) * Mat4::scale(Vec3{0.85f, 0.8f, 0.9f}));
+    attempt addModel(b, models, "trashbag", onWall(west, 8.75f, CURB, 0.95f, -0.8f) * Mat4::scale(Vec3{0.9f, 0.75f, 0.9f}));
+    attempt addModel(b, models, "cardboard_box_01", onWall(west, 11.8f, CURB + 0.18f, 0.35f, 0.25f));
+    attempt addModel(b, models, "cardboard_box_01", onWall(west, 11.75f, CURB + 0.52f, 0.4f, -0.35f));
+    attempt addModel(b, models, "street_rat", onWall(west, 12.4f, CURB, 0.9f, 2.2f));
+    // air conditioners under windows, a utility box and the hydrant by the street
+    attempt addNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit", onWall(west, 4.5f, 4.0f, 0.25f));
+    attempt addNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit_rusted", onWall(west, 25.5f, 7.0f, 0.25f));
+    attempt addNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit", onWall(west, 34.5f, 10.0f, 0.25f));
+    attempt addNode(b, models, "exterior_aircon_unit", "exterior_aircon_unit_rusted", onWall(west, 28.5f, 4.0f, 0.25f));
+    attempt addModel(b, models, "utility_box_02", onWall(west, 27.0f, CURB, 0.24f));
+    attempt addNode(b, models, "fire_hydrant", "fire_hydrant_aged", placed(Vec3{-half + SIDEWALK - 0.35f, CURB, 1.6f}, 0.5f));
+    for (cap in ["fire_hydrant_cap_01_aged", "fire_hydrant_cap_02_aged", "fire_hydrant_cap_03_aged", "fire_hydrant_chain_aged"])
+    {
+        attempt addNode(b, models, "fire_hydrant", cap, placed(Vec3{-half + SIDEWALK - 0.35f, CURB, 1.6f}, 0.5f));
+    }
+
+    // ---- the east side: the factory's loading doors, a car under a cover, the fire
+    // (the factory's frame runs from the far end: x along it is ALLEY_LENGTH - z)
+    attempt addModel(b, models, "covered_car", placed(Vec3{1.25f, 0.0f, 27.0f}, 0.04f));
+    attempt addModel(b, models, "concrete_road_barrier", placed(Vec3{-0.6f, 0.0f, 35.2f}, 0.15f));
+    attempt addModel(b, models, "concrete_road_barrier", placed(Vec3{1.1f, 0.0f, 35.0f}, -0.1f));
+    // crates, barrels and tyres by the garage door
+    attempt addNode(b, models, "wooden_crate_02", "wooden_crate_02_crate", onWall(east, 19.0f, CURB, 0.4f, PI * 0.5f));
+    attempt addNode(b, models, "wooden_crate_02", "wooden_crate_02_lid", onWall(east, 19.0f, CURB + 0.42f, 0.4f, PI * 0.5f));
+    attempt addNode(b, models, "wooden_crate_02", "wooden_crate_02_crate", onWall(east, 18.85f, CURB + 0.45f, 0.42f, PI * 0.5f + 0.08f));
+    attempt addModel(b, models, "boombox", onWall(east, 18.6f, CURB + 0.89f, 0.45f, 0.2f));
+    attempt addModel(b, models, "Barrel_02", onWall(east, 20.4f, CURB, 0.35f));
+    attempt addModel(b, models, "Barrel_02", onWall(east, 20.95f, CURB, 0.55f, 1.0f));
+    attempt addModel(b, models, "old_tyre", onWall(east, 17.6f, CURB + 0.3f, 0.12f, 0.0f) * Mat4::rotate(Quat::axisAngle(Vec3{1.0f, 0.0f, 0.0f}, 0.12f)));
+    attempt addModel(b, models, "old_tyre", placed(Vec3{half - SIDEWALK - 0.6f, 0.08f, 15.6f}, 0.0f) * Mat4::rotate(Quat::axisAngle(Vec3{1.0f, 0.0f, 0.0f}, PI * 0.5f)));
+    attempt addModel(b, models, "rusted_wheel_rim_01", placed(Vec3{half - SIDEWALK - 0.62f, 0.24f, 15.62f}, 0.6f) * Mat4::rotate(Quat::axisAngle(Vec3{1.0f, 0.0f, 0.0f}, PI * 0.5f)));
+    // the shutter with the graffiti, and the cans that painted it
+    attempt addNode(b, models, "rollershutter_door", "rollershutter_door_graffiti", onWall(east, 16.5f, CURB));
+    attempt addModel(b, models, "spray_paint_bottles_02", onWall(east, 15.7f, CURB, 0.5f, 0.7f));
+    attempt addModel(b, models, "cardboard_box_01", onWall(east, 26.0f, CURB + 0.18f, 0.4f, 0.1f));
+    // the factory's pipes and ducts, and its security lights over the doors
+    attempt addDrainpipe(b, models, east, 0.4f, 18.0f);
+    attempt addDrainpipe(b, models, east, 24.1f, 18.0f);
+    attempt addDuct(b, models, east, 33.0f, 7.6f, 4L);
+    attempt addModel(b, models, "security_camera_01", onWall(east, 34.5f, 3.6f, 0.05f, 0.5f));
+    for (x, aimX in [(7.5f, 7.5f), (21.0f, 18.0f), (28.5f, 31.5f)])
+    {
+        attempt addModel(b, models, "security_light", onWall(east, x, 3.4f), true);
+        let from = xyz(onWall(east, x, 3.1f, 0.3f).column(3L));
+        let to = xyz(onWall(east, aimX, 0.0f, 2.2f).column(3L));
+        addLamp(scene, "security light", from, to, cool, 40.0f, 0.6f);
+    }
+
+    // ---- the fire in the barrel stove, where someone stands to keep warm
+    let stove = Vec3{1.6f, 0.0f, 19.6f};
+    attempt addModel(b, models, "barrel_stove", placed(stove, 0.3f));
+    let embers = attempt lib.material(r, "embers", Surface{color: srgb(255, 120, 40), glow: srgb(255, 110, 30), emission: 6.0f});
+    attempt addProp(scene, r, lib, "sphere", embers, Transform{stove + Vec3{0.0f, 0.8f, 0.0f}, Quat::identity(), Vec3{0.25f, 0.05f, 0.25f}}, 0.0f, false);
+    scene.world.spawn(Torch{Name{"stove fire"}, Transform::at(stove + Vec3{0.0f, 1.25f, 0.0f}), PointLight{Vec3{1.0f, 0.5f, 0.18f}, 8.0f, 0.9f},
+                            Flicker{8.0f, 0.35f, 7.0f, 0.3f}});
+
+    // ---- the streets' lamps, at the corners
+    // (the renderer takes 8 spot lights: the far one is a point light)
+    for (corner in [Vec3{-half - 1.0f, 0.0f, -1.4f}, Vec3{half + 2.5f, 0.0f, -1.4f}, Vec3{-half - 2.0f, 0.0f, ALLEY_LENGTH + 1.4f}])
+    {
+        attempt addModel(b, models, "street_lamp_01", placed(corner, 0.0f), true);
+        let bulb = corner + Vec3{0.0f, 3.55f, 0.0f};
+        if (corner.z > 0.0f) { scene.world.spawn(Lamp{Name{"street lamp"}, Transform::at(bulb), PointLight{sodium, 10.0f, 1.2f}}); }
+        else { addLamp(scene, "street lamp", bulb, corner + Vec3{0.0f, 0.0f, 0.01f}, sodium, 60.0f, 0.35f); }
+    }
+    // light spilling from the lit windows onto the fire escape
+    for (y in [4.5f, 7.5f])
+    {
+        scene.world.spawn(Lamp{Name{"window light"}, Transform::at(xyz(onWall(west, 13.5f, y, 0.6f).column(3L))), PointLight{indoors(), 0.8f, 0.8f}});
+    }
+    // a manhole in the cobbles
+    attempt addModel(b, models, "water_manhole_cover", placed(Vec3{0.2f, -0.02f, 10.5f}, 0.4f));
+    return;
+}
+
+// ---- the scene
+
+def buildAlley(r: Renderer&, view: View, hour: float32) -> Result<Scene>
+{
+    var scene: Scene;
+    var models: Models;
+    var b: Batches;
+    var lib: Library;
+    attempt addAlleyFacades(b, models);
+    attempt addProps(scene, r, lib, b, models);
+    attempt addGround(b);
+    attempt addRoofs(b);
+
+    attempt b.spawn(scene, r, models);
+    eprint(f"flame: the alley: {b.recipes.len()} materials, {b.triangles(models) / 1000L}k triangles");
+
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    // the compass turned so that the afternoon sun comes in from the street, low over the apartments, and lights the
+    // factory's wall along the alley
+    scene.setDaylight(Daylight{hour, radians(55.0f), radians(-48.0f)});
+    player(scene, view, 400.0f, 6.0f);
+    scene.environment.fogStart = 40.0f;
+    scene.environment.fogEnd = 300.0f;
+    scene.environment.ambient = 0.5f;
+    r.shadowDistance = 80.0f;
+    return scene;
+}

@@ -1,0 +1,434 @@
+// flame::math - the engine's vectors, quaternions and matrices (Core/Math in the C++ engine).
+//
+// Space is left-handed, as in Flame: x right, y up, z forward (away from a camera with no rotation). Matrices act on
+// column vectors (p' = M * p) and are stored column by column, as GLSL's mat4 is, so they go to shaders as they are.
+// The .fl3d and .flan files store their matrices the same way. Projections map depth to [0, 1] and flip y, for
+// Vulkan's clip space.
+
+import std::math;
+import std::collections;
+
+const PI = 3.14159265f;
+
+def sqrtf(x: float32) -> float32 { return sqrt(x as float64) as float32; }
+def sinf(x: float32) -> float32 { return sin(x as float64) as float32; }
+def cosf(x: float32) -> float32 { return cos(x as float64) as float32; }
+def tanf(x: float32) -> float32 { return tan(x as float64) as float32; }
+def atan2f(y: float32, x: float32) -> float32 { return atan2(y as float64, x as float64) as float32; }
+def powf(x: float32, y: float32) -> float32 { return pow(x as float64, y as float64) as float32; }
+def absf(x: float32) -> float32 { return x < 0.0f ? -x : x; }
+def minf(a: float32, b: float32) -> float32 { return a < b ? a : b; }
+def maxf(a: float32, b: float32) -> float32 { return a > b ? a : b; }
+def clampf(x: float32, lo: float32, hi: float32) -> float32 { return x < lo ? lo : (x > hi ? hi : x); }
+def lerpf(a: float32, b: float32, t: float32) -> float32 { return a + (b - a) * t; }
+def radians(degrees: float32) -> float32 { return degrees * PI / 180.0f; }
+def floorf(x: float32) -> float32 { return floor(x as float64) as float32; }
+def fractf(x: float32) -> float32 { return x - floorf(x); }
+def asinf(x: float32) -> float32 { return asin(clampf(x, -1.0f, 1.0f) as float64) as float32; }
+def smoothstepf(lo: float32, hi: float32, x: float32) -> float32
+{
+    let t = clampf((x - lo) / (hi - lo), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// ---- vectors
+
+struct Vec2 { var x: float32; var y: float32; }
+struct Vec3 { var x: float32; var y: float32; var z: float32; }
+struct Vec4 { var x: float32; var y: float32; var z: float32; var w: float32; }
+
+def operator+(a: Vec2, b: Vec2) -> Vec2 { return Vec2{a.x + b.x, a.y + b.y}; }
+def operator-(a: Vec2, b: Vec2) -> Vec2 { return Vec2{a.x - b.x, a.y - b.y}; }
+def operator*(a: Vec2, k: float32) -> Vec2 { return Vec2{a.x * k, a.y * k}; }
+
+def operator+(a: Vec3, b: Vec3) -> Vec3 { return Vec3{a.x + b.x, a.y + b.y, a.z + b.z}; }
+def operator-(a: Vec3, b: Vec3) -> Vec3 { return Vec3{a.x - b.x, a.y - b.y, a.z - b.z}; }
+def operator-(a: Vec3) -> Vec3 { return Vec3{-a.x, -a.y, -a.z}; }
+def operator*(a: Vec3, k: float32) -> Vec3 { return Vec3{a.x * k, a.y * k, a.z * k}; }
+def operator*(k: float32, a: Vec3) -> Vec3 { return Vec3{a.x * k, a.y * k, a.z * k}; }
+def operator*(a: Vec3, b: Vec3) -> Vec3 { return Vec3{a.x * b.x, a.y * b.y, a.z * b.z}; }
+def operator/(a: Vec3, k: float32) -> Vec3 { return Vec3{a.x / k, a.y / k, a.z / k}; }
+
+def operator+(a: Vec4, b: Vec4) -> Vec4 { return Vec4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+def operator*(a: Vec4, k: float32) -> Vec4 { return Vec4{a.x * k, a.y * k, a.z * k, a.w * k}; }
+
+def vec3(x: float32, y: float32, z: float32) -> Vec3 { return Vec3{x, y, z}; }
+def vec4(v: Vec3, w: float32) -> Vec4 { return Vec4{v.x, v.y, v.z, w}; }
+def xyz(v: Vec4) -> Vec3 { return Vec3{v.x, v.y, v.z}; }
+
+def dot(a: Vec3, b: Vec3) -> float32 { return a.x * b.x + a.y * b.y + a.z * b.z; }
+def cross(a: Vec3, b: Vec3) -> Vec3 { return Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+def length(a: Vec3) -> float32 { return sqrtf(dot(a, a)); }
+def distance(a: Vec3, b: Vec3) -> float32 { return length(a - b); }
+def normalize(a: Vec3) -> Vec3
+{
+    let l = length(a);
+    return l > 0.0f ? a / l : a;
+}
+def lerp(a: Vec3, b: Vec3, t: float32) -> Vec3 { return a + (b - a) * t; }
+def mix3(a: Vec3, b: Vec3, t: float32) -> Vec3 { return lerp(a, b, clampf(t, 0.0f, 1.0f)); }   // t clamped to 0..1
+def minv(a: Vec3, b: Vec3) -> Vec3 { return Vec3{minf(a.x, b.x), minf(a.y, b.y), minf(a.z, b.z)}; }
+def maxv(a: Vec3, b: Vec3) -> Vec3 { return Vec3{maxf(a.x, b.x), maxf(a.y, b.y), maxf(a.z, b.z)}; }
+
+// ---- quaternions: x, y, z the vector part, w the scalar (Flame's FQuaternion is r, i, j, k)
+
+struct Quat
+{
+    var x: float32;
+    var y: float32;
+    var z: float32;
+    var w: float32 = 1.0f;
+
+    static def identity() -> Quat { return Quat{0.0f, 0.0f, 0.0f, 1.0f}; }
+
+    // A turn of `angle` radians about `axis`. In a left-handed space a positive angle turns clockwise, looking along
+    // the axis: about y, it turns +z toward +x (a camera's yaw to the right).
+    static def axisAngle(axis: Vec3, angle: float32) -> Quat
+    {
+        let a = normalize(axis);
+        let s = sinf(angle * 0.5f);
+        return Quat{a.x * s, a.y * s, a.z * s, cosf(angle * 0.5f)};
+    }
+
+    // The rotation of a matrix's upper 3x3 (which must be one), column-major.
+    static def fromMatrix(m: const Mat4&) -> Quat
+    {
+        let m00 = m.at(0, 0); let m11 = m.at(1, 1); let m22 = m.at(2, 2);
+        let trace = m00 + m11 + m22;
+        var q: Quat;
+        if (trace > 0.0f)
+        {
+            let s = sqrtf(trace + 1.0f) * 2.0f;
+            q = Quat{(m.at(2, 1) - m.at(1, 2)) / s, (m.at(0, 2) - m.at(2, 0)) / s, (m.at(1, 0) - m.at(0, 1)) / s, 0.25f * s};
+        }
+        else if (m00 > m11 && m00 > m22)
+        {
+            let s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+            q = Quat{0.25f * s, (m.at(0, 1) + m.at(1, 0)) / s, (m.at(0, 2) + m.at(2, 0)) / s, (m.at(2, 1) - m.at(1, 2)) / s};
+        }
+        else if (m11 > m22)
+        {
+            let s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+            q = Quat{(m.at(0, 1) + m.at(1, 0)) / s, 0.25f * s, (m.at(1, 2) + m.at(2, 1)) / s, (m.at(0, 2) - m.at(2, 0)) / s};
+        }
+        else
+        {
+            let s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+            q = Quat{(m.at(0, 2) + m.at(2, 0)) / s, (m.at(1, 2) + m.at(2, 1)) / s, 0.25f * s, (m.at(1, 0) - m.at(0, 1)) / s};
+        }
+        return q.normalized();
+    }
+
+    def normalized() -> Quat
+    {
+        let l = sqrtf(x * x + y * y + z * z + w * w);
+        return l > 0.0f ? Quat{x / l, y / l, z / l, w / l} : Quat::identity();
+    }
+
+    def inverse() -> Quat { return Quat{-x, -y, -z, w}; }
+
+    // The vector turned by this rotation.
+    def rotate(v: Vec3) -> Vec3
+    {
+        let u = Vec3{x, y, z};
+        let t = cross(u, v) * 2.0f;
+        return v + t * w + cross(u, t);
+    }
+}
+
+// a * b turns by b first, then by a.
+def operator*(a: Quat, b: Quat) -> Quat
+{
+    return Quat{a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+// From a to b along the shorter arc (FQuaternion::Slerp).
+def slerp(a: Quat, b0: Quat, t: float32) -> Quat
+{
+    var b = b0;
+    var cosTheta = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (cosTheta < 0.0f)
+    {
+        b = Quat{-b.x, -b.y, -b.z, -b.w};
+        cosTheta = -cosTheta;
+    }
+    if (cosTheta > 0.9995f) // nearly the same: a straight line is as good, and stable
+    {
+        return Quat{lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t), lerpf(a.w, b.w, t)}.normalized();
+    }
+    let theta = atan2f(sqrtf(1.0f - cosTheta * cosTheta), cosTheta);
+    let s = sinf(theta);
+    let wa = sinf((1.0f - t) * theta) / s;
+    let wb = sinf(t * theta) / s;
+    return Quat{a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb};
+}
+
+// ---- 4x4 matrices, column-major: the element in row r, column c is m[c * 4 + r]
+
+struct Mat4
+{
+    var m: float32[16];
+
+    static def identity() -> Mat4
+    {
+        var out: Mat4;
+        out.m[0] = 1.0f; out.m[5] = 1.0f; out.m[10] = 1.0f; out.m[15] = 1.0f;
+        return out;
+    }
+
+    def at(row: int64, col: int64) -> float32 { return m[col * 4L + row]; }
+    def set(row: int64, col: int64, value: float32) { m[col * 4L + row] = value; }
+
+    def column(c: int64) -> Vec4 { return Vec4{m[c * 4L], m[c * 4L + 1L], m[c * 4L + 2L], m[c * 4L + 3L]}; }
+    def translation() -> Vec3 { return Vec3{m[12], m[13], m[14]}; }
+
+    def transformPoint(p: Vec3) -> Vec3
+    {
+        let v = self * Vec4{p.x, p.y, p.z, 1.0f};
+        return Vec3{v.x / v.w, v.y / v.w, v.z / v.w};
+    }
+    def transformDir(d: Vec3) -> Vec3 { return xyz(self * Vec4{d.x, d.y, d.z, 0.0f}); }
+
+    def transposed() -> Mat4
+    {
+        var out: Mat4;
+        for (r in Range(4L)) { for (c in Range(4L)) { out.set(r, c, at(c, r)); } }
+        return out;
+    }
+
+    // The inverse (by cofactors); a singular matrix gives the identity.
+    def inverse() -> Mat4
+    {
+        let a = m;
+        var inv: float32[16];
+        inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+        inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+        inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+        inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+        inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+        inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+        inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+        inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+        inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+        inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+        inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+        inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+        inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+        inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+        inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+        inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+        let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+        if (absf(det) < 1e-12f) { return Mat4::identity(); }
+        var out: Mat4;
+        for (i in Range(16L)) { out.m[i] = inv[i] / det; }
+        return out;
+    }
+
+    static def translate(t: Vec3) -> Mat4
+    {
+        var out = Mat4::identity();
+        out.m[12] = t.x; out.m[13] = t.y; out.m[14] = t.z;
+        return out;
+    }
+
+    static def scale(s: Vec3) -> Mat4
+    {
+        var out = Mat4::identity();
+        out.m[0] = s.x; out.m[5] = s.y; out.m[10] = s.z;
+        return out;
+    }
+
+    static def rotate(q: Quat) -> Mat4
+    {
+        let x = q.x; let y = q.y; let z = q.z; let w = q.w;
+        var out = Mat4::identity();
+        out.set(0, 0, 1.0f - 2.0f * (y * y + z * z)); out.set(0, 1, 2.0f * (x * y - z * w));        out.set(0, 2, 2.0f * (x * z + y * w));
+        out.set(1, 0, 2.0f * (x * y + z * w));        out.set(1, 1, 1.0f - 2.0f * (x * x + z * z)); out.set(1, 2, 2.0f * (y * z - x * w));
+        out.set(2, 0, 2.0f * (x * z - y * w));        out.set(2, 1, 2.0f * (y * z + x * w));        out.set(2, 2, 1.0f - 2.0f * (x * x + y * y));
+        return out;
+    }
+
+    // Scale, then rotate, then move: an object's world matrix.
+    static def trs(t: Vec3, r: Quat, s: Vec3) -> Mat4 { return Mat4::translate(t) * Mat4::rotate(r) * Mat4::scale(s); }
+
+    // A left-handed perspective (FPerspectiveMatrix) for Vulkan: y up becomes y down, depth 0 at `near`, 1 at `far`.
+    static def perspective(fovY: float32, aspect: float32, near: float32, far: float32) -> Mat4
+    {
+        let f = 1.0f / tanf(fovY * 0.5f);
+        var out: Mat4;
+        out.m[0] = f / aspect;
+        out.m[5] = -f;
+        out.m[10] = far / (far - near);
+        out.m[11] = 1.0f;
+        out.m[14] = -near * far / (far - near);
+        return out;
+    }
+
+    // A box from (left, bottom, near) to (right, top, far) onto Vulkan's clip space (FOrthographicMatrix).
+    static def orthographic(left: float32, right: float32, bottom: float32, top: float32, near: float32, far: float32) -> Mat4
+    {
+        var out = Mat4::identity();
+        out.m[0] = 2.0f / (right - left);
+        out.m[5] = -2.0f / (top - bottom);
+        out.m[10] = 1.0f / (far - near);
+        out.m[12] = -(right + left) / (right - left);
+        out.m[13] = (top + bottom) / (top - bottom);
+        out.m[14] = -near / (far - near);
+        return out;
+    }
+
+    // A left-handed view from `eye` toward `target` (FViewMatrix): the target ends up on +z.
+    static def lookAt(eye: Vec3, target: Vec3, up: Vec3) -> Mat4
+    {
+        let f = normalize(target - eye);
+        let s = normalize(cross(up, f));
+        let u = cross(f, s);
+        var out = Mat4::identity();
+        out.set(0, 0, s.x); out.set(0, 1, s.y); out.set(0, 2, s.z); out.set(0, 3, -dot(s, eye));
+        out.set(1, 0, u.x); out.set(1, 1, u.y); out.set(1, 2, u.z); out.set(1, 3, -dot(u, eye));
+        out.set(2, 0, f.x); out.set(2, 1, f.y); out.set(2, 2, f.z); out.set(2, 3, -dot(f, eye));
+        return out;
+    }
+}
+
+def operator*(a: const Mat4&, b: const Mat4&) -> Mat4
+{
+    var out: Mat4;
+    for (c in Range(4L))
+    {
+        for (r in Range(4L))
+        {
+            var sum = 0.0f;
+            for (k in Range(4L)) { sum += a.m[k * 4L + r] * b.m[c * 4L + k]; }
+            out.m[c * 4L + r] = sum;
+        }
+    }
+    return out;
+}
+
+def operator*(a: const Mat4&, v: Vec4) -> Vec4
+{
+    return Vec4{a.m[0] * v.x + a.m[4] * v.y + a.m[8] * v.z + a.m[12] * v.w,
+                a.m[1] * v.x + a.m[5] * v.y + a.m[9] * v.z + a.m[13] * v.w,
+                a.m[2] * v.x + a.m[6] * v.y + a.m[10] * v.z + a.m[14] * v.w,
+                a.m[3] * v.x + a.m[7] * v.y + a.m[11] * v.z + a.m[15] * v.w};
+}
+
+// ---- transforms (FTransform): where a thing is and which way it faces
+
+struct Transform
+{
+    var position: Vec3;
+    var orientation: Quat;
+    var scale: Vec3 = Vec3{1.0f, 1.0f, 1.0f};
+
+    static def at(position: Vec3) -> Transform { return Transform{position, Quat::identity()}; }
+
+    // A rigid transform from a matrix's translation and rotation (FTransform(FMatrix4)); scale is dropped.
+    static def fromMatrix(m: const Mat4&) -> Transform { return Transform{m.translation(), Quat::fromMatrix(m)}; }
+
+    def matrix() -> Mat4 { return Mat4::trs(position, orientation, scale); }
+
+    def forward() -> Vec3 { return orientation.rotate(Vec3{0.0f, 0.0f, 1.0f}); }
+    def right() -> Vec3 { return orientation.rotate(Vec3{1.0f, 0.0f, 0.0f}); }
+    def up() -> Vec3 { return orientation.rotate(Vec3{0.0f, 1.0f, 0.0f}); }
+}
+
+// Between two poses: positions along a line, orientations along the sphere (FTransform::Interp).
+def interpolate(a: const Transform&, b: const Transform&, t: float32) -> Transform
+{
+    return Transform{lerp(a.position, b.position, t), slerp(a.orientation, b.orientation, t), lerp(a.scale, b.scale, t)};
+}
+
+// ---- volumes
+
+// An axis-aligned box. An empty one (degenerate) grows to hold whatever it encloses.
+struct AABB
+{
+    var lo: Vec3 = Vec3{1e30f, 1e30f, 1e30f};
+    var hi: Vec3 = Vec3{-1e30f, -1e30f, -1e30f};
+
+    def enclose(p: Vec3) { lo = minv(lo, p); hi = maxv(hi, p); }
+    def center() -> Vec3 { return (lo + hi) * 0.5f; }
+    def size() -> Vec3 { return hi - lo; }
+    def isEmpty() -> bool { return hi.x < lo.x; }
+}
+
+// The 8 corners of what `viewProjection` sees, near plane first (as Camera::GetFrustumCorners): 0-3 at depth 0,
+// 4-7 at depth 1, in the same order, so corner i + 4 is straight behind corner i.
+def frustumCorners(viewProjection: const Mat4&) -> List<Vec3>
+{
+    let inv = viewProjection.inverse();
+    var out: List<Vec3>;
+    for (z in [0.0f, 1.0f])
+    {
+        for (xy in [Vec2{-1.0f, -1.0f}, Vec2{1.0f, -1.0f}, Vec2{1.0f, 1.0f}, Vec2{-1.0f, 1.0f}])
+        {
+            out.append(inv.transformPoint(Vec3{xy.x, xy.y, z}));
+        }
+    }
+    return out;
+}
+
+// ---- tests (nsc test flame/math.ns)
+
+def near(a: float32, b: float32) -> bool { return absf(a - b) < 1e-4f; }
+def nearv(a: Vec3, b: Vec3) -> bool { return near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z); }
+
+test "a matrix times its inverse is the identity"
+{
+    let m = Mat4::trs(Vec3{1.0f, -2.0f, 3.0f}, Quat::axisAngle(Vec3{1.0f, 2.0f, 0.5f}, 0.7f), Vec3{2.0f, 0.5f, 1.5f});
+    let id = m * m.inverse();
+    for (r in Range(4L)) { for (c in Range(4L)) { expect(near(id.at(r, c), r == c ? 1.0f : 0.0f)); } }
+}
+
+test "a quaternion and its matrix turn vectors the same way, and fromMatrix gives it back"
+{
+    let q = Quat::axisAngle(Vec3{0.3f, 1.0f, -0.2f}, 2.1f);
+    let v = Vec3{0.5f, -1.0f, 2.0f};
+    expect(nearv(q.rotate(v), Mat4::rotate(q).transformDir(v)));
+    let back = Quat::fromMatrix(Mat4::rotate(q));
+    expect(nearv(back.rotate(v), q.rotate(v)));
+}
+
+test "yaw to the right turns forward toward +x"
+{
+    let q = Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, PI * 0.5f);
+    expect(nearv(q.rotate(Vec3{0.0f, 0.0f, 1.0f}), Vec3{1.0f, 0.0f, 0.0f}));
+}
+
+test "slerp goes halfway, the short way round"
+{
+    let a = Quat::identity();
+    let b = Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, 1.2f);
+    let half = slerp(a, b, 0.5f);
+    let expected = Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, 0.6f);
+    let v = Vec3{0.0f, 0.0f, 1.0f};
+    expect(nearv(half.rotate(v), expected.rotate(v)));
+    // -b is the same rotation; slerp must not go the long way to reach it
+    let negated = Quat{-b.x, -b.y, -b.z, -b.w};
+    expect(nearv(slerp(a, negated, 0.5f).rotate(v), expected.rotate(v)));
+}
+
+test "the view puts its target ahead, and the projection maps near to 0 and far to 1"
+{
+    let view = Mat4::lookAt(Vec3{0.0f, 0.0f, -5.0f}, Vec3{0.0f, 0.0f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f});
+    expect(nearv(view.transformPoint(Vec3{0.0f, 0.0f, 0.0f}), Vec3{0.0f, 0.0f, 5.0f}));
+    expect(nearv(view.transformPoint(Vec3{1.0f, 0.0f, -5.0f}), Vec3{1.0f, 0.0f, 0.0f}));   // +x stays right
+    let proj = Mat4::perspective(1.2f, 1.5f, 0.1f, 100.0f);
+    expect(near(proj.transformPoint(Vec3{0.0f, 0.0f, 0.1f}).z, 0.0f));
+    expect(near(proj.transformPoint(Vec3{0.0f, 0.0f, 100.0f}).z, 1.0f));
+    expect(proj.transformPoint(Vec3{0.0f, 1.0f, 5.0f}).y < 0.0f);   // up is -y in Vulkan's clip space
+}
+
+test "frustum corners come back through the projection"
+{
+    let vp = Mat4::perspective(1.0f, 1.0f, 1.0f, 10.0f) * Mat4::lookAt(Vec3{}, Vec3{0.0f, 0.0f, 1.0f}, Vec3{0.0f, 1.0f, 0.0f});
+    let corners = frustumCorners(vp);
+    expectEq(corners.len(), 8L);
+    expect(near(corners[0].z, 1.0f));
+    expect(near(corners[4].z, 10.0f));
+}

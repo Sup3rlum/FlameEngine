@@ -1,0 +1,1099 @@
+// flame::renderer - the deferred renderer (Renderer/Deferred/DeferredRenderer.cpp).
+//
+// A frame, as DeferredRenderer::Render ran it:
+//   1. StageLightData: the camera, the lights and the sun's shadow cascades into this frame's FrameData buffer, and
+//      every rigged model's joint matrices into its joints buffer (the shaders read both through buffer addresses);
+//   2. the sun's cascaded shadow map: each cascade's depth and depth squared (variance shadow maps);
+//   3. RenderGBuffer: static and skinned geometry into the G-buffer (view-space normals, albedo, roughness /
+//      metallic / occlusion, emission) and depth;
+//   4. ambient occlusion from depth and normals, blurred (HBAO+ in Flame);
+//   5. RenderLighting: a screen-wide pass lighting the G-buffer into an HDR image, with the sky behind;
+//   6. RenderPostProcess: exposure and the ACES curve into an sRGB image, then FXAA (SMAA in Flame) into the
+//      target, a window's swapchain image or an image to save.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import vulkan;
+import vulkan::vk;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::rhi;
+import flame::ltc;
+
+const CASCADES = 4L;
+const SHADOW_SIZE = 2048u;
+const UPLOADS = 67108864ul;                 // the least the staging buffer for meshes holds: 64 MB
+const CASCADE_BIAS = 35.0f;       // how far behind a cascade's box casters still count (cascadeBias in Scene.cpp)
+const MAX_MATERIALS = 128u;
+const MAX_JOINT_MATRICES = 16384L;
+const MAX_DIR_LIGHTS = 4L;
+const MAX_POINT_LIGHTS = 64L;
+const MAX_SPOT_LIGHTS = 8L;
+const MAX_AREA_LIGHTS = 64L;
+const BLOOM_LEVELS = 6L;        // bloom's images: half the screen's size, then each half the last
+
+// ---- what the shaders read (common.glsl's FrameData, member for member)
+
+struct GpuDirLight { var direction: Vec4; var radiance: Vec4; }
+struct GpuPointLight { var positionRadius: Vec4; var radiance: Vec4; }
+struct GpuSpotLight { var positionRadius: Vec4; var direction: Vec4; var radiance: Vec4; var aperture: Vec4; }
+struct GpuAreaLight { var centerRange: Vec4; var right: Vec4; var up: Vec4; var radiance: Vec4; }
+
+struct FrameData
+{
+    var view: Mat4;
+    var projection: Mat4;
+    var inverseView: Mat4;
+    var inverseProjection: Mat4;
+    var cameraPosition: Vec4;
+    var params: Vec4;           // near, far, time, exposure
+    var counts: Vec4;           // directional, point, spot lights; parallax steps
+    var fog: Vec4;              // start, end, thickness, ambient strength
+    var skyColor: Vec4;
+    var horizonColor: Vec4;
+    var groundColor: Vec4;
+    var shadowParams: Vec4;     // light bleeding cut, minimum variance, cascade blend zone, shadow strength
+    var cascadeViewProjection: Mat4[4];
+    var cascadeSplits: Vec4;
+    var dirLights: GpuDirLight[4];
+    var pointLights: GpuPointLight[64];
+    var spotLights: GpuSpotLight[8];
+    var extra: Vec4;            // area lights, bloom's strength; then unused
+    var areaLights: GpuAreaLight[64];
+}
+
+// Every draw's push constants (common.glsl's Draw).
+struct DrawConstants
+{
+    var world: Mat4;
+    var frame: uint64;
+    var joints: uint64;
+    var material: Vec4;         // emission, parallax scale, uv scale, and the cascade (shadow passes) or flow (G-buffer)
+    var surface: Vec4;          // wet below this world height (x), over a band this deep (y; 0: never); variation (z)
+    var layers: Vec4;           // a layered material's: its second and third layers' uv scales, and 1 (z; else 0)
+}
+
+// ---- resources
+
+// A coarser version of a mesh on the device (flame::content's Coarser), for the shadow passes.
+struct GpuLevel
+{
+    var vertices: vulkan::Buffer;
+    var indices: vulkan::Buffer;
+    var count: uint32;
+    var cell: float32;
+}
+
+struct GpuMesh
+{
+    var vertices: vulkan::Buffer;
+    var indices: vulkan::Buffer;
+    var count: uint32;
+    var skinned: bool;
+    var bounds: AABB;
+    var skeleton: int64 = -1L;
+    var coarser: List<GpuLevel>;    // finest first
+}
+
+struct Material
+{
+    var maps: List<Texture>;    // albedo, normal, detail, emissive
+    var parallax: float32;
+    var uvScale: float32 = 1.0f;
+    var emission: float32;
+    var flow: float32;          // how fast the normal map drifts (water), in textures a second
+    var wetBelow: float32;      // a shore's waterline: wet below it (in world height), over wetBand meters (0: dry)
+    var wetBand: float32;
+    var variation: float32;     // how much the albedo is varied at larger scales, against repeats (0 to 1: ground)
+    var layers: List<int64>;    // ground: the materials of its second and third layers (Renderer.layer), or none
+    var cutout: bool;           // its albedo's alpha says where it is: none where that's below half (leaves on cards)
+}
+
+// The images a frame renders through, which depend on the target's size.
+struct Targets
+{
+    var extent: vk::Extent2D;
+    var depth: Texture;
+    var normal: Texture;
+    var albedo: Texture;
+    var detail: Texture;
+    var emissive: Texture;
+    var occlusionRaw: Texture;
+    var occlusion: Texture;
+    var hdr: Texture;
+    var reflected: Texture;
+    var ldr: Texture;
+    var bloomDown: List<Texture>;   // the way down, from half size
+    var bloomUp: List<Texture>;     // and back up (one fewer: the smallest is its way down's)
+}
+
+def makeTargets(device: const vulkan::Device&, width: uint32, height: uint32) -> Result<Targets>
+{
+    let color = vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::Sampled;
+    return Targets{vk::Extent2D{width, height},
+                   attempt texture(device, width, height, vk::Format::D32Sfloat,
+                                   vk::ImageUsageFlags::DepthStencilAttachment | vk::ImageUsageFlags::Sampled),
+                   attempt texture(device, width, height, vk::Format::R16G16B16A16Sfloat, color),
+                   attempt texture(device, width, height, vk::Format::R8G8B8A8Srgb, color),
+                   attempt texture(device, width, height, vk::Format::R8G8B8A8Unorm, color),
+                   attempt texture(device, width, height, vk::Format::R16G16B16A16Sfloat, color),
+                   attempt texture(device, width, height, vk::Format::R8Unorm, color),
+                   attempt texture(device, width, height, vk::Format::R8Unorm, color),
+                   attempt texture(device, width, height, vk::Format::R16G16B16A16Sfloat, color),
+                   attempt texture(device, width, height, vk::Format::R16G16B16A16Sfloat, color),
+                   attempt texture(device, width, height, vk::Format::R8G8B8A8Srgb, color),
+                   attempt bloomLevels(device, width, height, BLOOM_LEVELS), attempt bloomLevels(device, width, height, BLOOM_LEVELS - 1L)};
+}
+
+def bloomLevels(device: const vulkan::Device&, width: uint32, height: uint32, n: int64) -> Result<List<Texture>>
+{
+    var out: List<Texture>;
+    var w = width;
+    var h = height;
+    for (i in Range(n))
+    {
+        w = w > 1u ? w / 2u : 1u;
+        h = h > 1u ? h / 2u : 1u;
+        out.append(attempt texture(device, w, h, vk::Format::R16G16B16A16Sfloat,
+                                   vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::Sampled));
+    }
+    return out;
+}
+
+// The pipelines and descriptor sets of the passes.
+struct Passes
+{
+    var gbuffer: Pipeline;
+    var gbufferSkinned: Pipeline;
+    var shadow: Pipeline;
+    var shadowSkinned: Pipeline;
+    var ssao: Pipeline;
+    var blur: Pipeline;
+    var lighting: Pipeline;
+    var reflections: Pipeline;
+    var tonemap: Pipeline;
+    var fxaa: Pipeline;
+    var gbufferCutout: Pipeline;     // cut out materials': theirs leave a fragment out where their alpha is below
+    var shadowCutout: Pipeline;      // half, which takes early depth testing away from the rest, if they shared one
+    var bloomDown: Pipeline;
+    var bloomUp: Pipeline;
+}
+
+struct Samplers
+{
+    var linear: Sampler;
+    var nearest: Sampler;
+    var material: Sampler;
+    var shadow: Sampler;
+}
+
+// Statistics of the last frame drawn.
+struct FrameStats
+{
+    var draws: int64;
+    var shadowDraws: int64;
+    var triangles: int64;
+    var shadowTriangles: int64;
+    var joints: int64;
+    var culled: int64;          // draws skipped, for the camera and the cascades, as out of view
+}
+
+struct Renderer
+{
+    var device: vulkan::Device;
+    var outputFormat: vk::Format;
+    var passes: Passes;
+    var samplers: Samplers;
+    var materialSets: Descriptors;
+    var ssaoSet: Descriptors;
+    var blurSet: Descriptors;
+    var lightingSet: Descriptors;
+    var reflectionsSet: Descriptors;
+    var tonemapSet: Descriptors;
+    var bloomSet: Descriptors;      // each level down's source, then each level up's two
+    var fxaaSet: Descriptors;
+    var targets: Targets;
+    var shadowMoments: Texture;
+    var shadowDepth: Texture;
+    var frameBuffers: List<vulkan::Buffer>;
+    var jointBuffers: List<vulkan::Buffer>;
+    var meshes: List<GpuMesh>;
+    var uploads: vulkan::Buffer;            // what meshes and materials' maps are staged in, on their way to the device
+    var skeletons: List<Skeleton>;
+    var materials: List<Material>;
+    var stats: FrameStats;
+    var shadowsOn: bool = true;
+    var reflectionsOn: bool = true;
+    var occlusionOn: bool = true;
+    var parallaxSteps: float32 = 24.0f;
+    var parallaxOn: bool = true;            // whether materials with relief march their height maps (or lie flat)
+    var shadowDistance: float32 = 140.0f;   // how far from the camera the sun's shadows reach
+    var cullingOn: bool = true;
+    var cameraClip: Mat4;                   // this frame's view-projection, and each cascade's, for culling
+    var cascadeClip: List<Mat4>;
+    var cascadeTexel: List<float32>;        // how wide each cascade's texels are, in meters
+    var coarserOn: bool = true;             // whether meshes' coarser versions stand in where they may
+    var cutouts: int64;                     // how many of the materials are cut out (Material.cutout)
+    var cameraAt: Vec3;                     // where the camera is, this frame
+    var pixelSpread: float32;               // how wide a pixel is, a meter off
+    var bloomOn: bool = true;               // (where the scene has any: Environment.bloom)
+    var rectanglesOn: bool = true;          // whether rectangle lights (AreaLight) light anything
+    var ltcInverses: Texture;               // the area lights' table (flame::ltc)
+    var ltcAmplitudes: Texture;
+
+    // ---- assets
+
+    // A mesh, with coarser versions of it (flame::content's coarser) for the shadow passes to draw where the shadow
+    // map's texels are bigger than what they leave out.
+    def addMesh(data: const MeshData&) -> Result<int64> { return addMesh(data, coarser(data)); }
+
+    // The same, with its coarser versions made already (on other cores, say). The mesh and its versions go through
+    // one staging buffer (`uploads`, kept for the next) in one submission: hundreds of meshes load in a fraction of
+    // the time they take a buffer at a time.
+    def addMesh(data: const MeshData&, levels: const List<Coarser>&) -> Result<int64>
+    {
+        // vertices then indices: the mesh's, then each version's
+        var sizes: List<uint64>;
+        sizes.append((data.vertices.len() * sizeof(StaticVertex)) as uint64);
+        sizes.append((data.indices.len() * sizeof(uint32)) as uint64);
+        for (level in levels)
+        {
+            sizes.append((level.mesh.vertices.len() * sizeof(StaticVertex)) as uint64);
+            sizes.append((level.mesh.indices.len() * sizeof(uint32)) as uint64);
+        }
+        var offsets: List<uint64>;
+        var total = 0ul;
+        for (size in sizes)
+        {
+            offsets.append(total);
+            total += (size + 255ul) / 256ul * 256ul;
+        }
+        if (uploads.size < total)
+        {
+            uploads = attempt device.buffer(total > UPLOADS ? total : UPLOADS, vk::BufferUsageFlags::TransferSrc, vulkan::Memory::Upload);
+        }
+        uploads.write<StaticVertex>(data.vertices, offsets[0]);
+        uploads.write<uint32>(data.indices, offsets[1]);
+        for (i in Range(levels.len()))
+        {
+            uploads.write<StaticVertex>(levels[i].mesh.vertices, offsets[2L + 2L * i]);
+            uploads.write<uint32>(levels[i].mesh.indices, offsets[3L + 2L * i]);
+        }
+        var buffers: List<vulkan::Buffer>;
+        for (i in Range(sizes.len()))
+        {
+            let usage = i % 2L == 0L ? vk::BufferUsageFlags::VertexBuffer : vk::BufferUsageFlags::IndexBuffer;
+            buffers.append(attempt device.buffer(sizes[i], usage | vk::BufferUsageFlags::TransferDst, vulkan::Memory::Device));
+        }
+        let from = &uploads;
+        attempt device.run((cmd) => {
+            for (i in Range(sizes.len())) { cmd.copyBuffer(*from, buffers[i], sizes[i], offsets[i]); }
+        });
+        var mesh = GpuMesh{take(buffers[0]), take(buffers[1]), data.indices.len() as uint32, false, data.bounds};
+        for (i in Range(levels.len()))
+        {
+            mesh.coarser.append(GpuLevel{take(buffers[2L + 2L * i]), take(buffers[3L + 2L * i]),
+                                         levels[i].mesh.indices.len() as uint32, levels[i].cell});
+        }
+        meshes.append(mesh);
+        return meshes.len() - 1L;
+    }
+
+    // A rigged model's mesh and its skeleton (Skeleton::of), which RiggedModel components pose.
+    def addRiggedMesh(data: const RiggedMeshData&) -> Result<int64>
+    {
+        let vertices = attempt device.upload<SkinnedVertex>(data.vertices, vk::BufferUsageFlags::VertexBuffer);
+        let indices = attempt device.upload<uint32>(data.indices, vk::BufferUsageFlags::IndexBuffer);
+        skeletons.append(Skeleton::of(data));
+        meshes.append(GpuMesh{vertices, indices, data.indices.len() as uint32, true, data.bounds, skeletons.len() - 1L});
+        return meshes.len() - 1L;
+    }
+
+    def addMaterial(image: const MaterialImage&) -> Result<int64>
+    {
+        if (materials.len() as uint32 >= MAX_MATERIALS) { return Error("too many materials"); }
+        var m = Material{parallax: image.parallax, uvScale: image.uvScale, emission: image.emission, flow: image.flow,
+                         wetBelow: image.wetBelow, wetBand: image.wetBand, variation: image.variation,
+                         cutout: image.cutout};
+        for (map, format in [(&image.albedo, vk::Format::R8G8B8A8Srgb), (&image.normal, vk::Format::R8G8B8A8Unorm),
+                             (&image.detail, vk::Format::R8G8B8A8Unorm), (&image.emissive, vk::Format::R8G8B8A8Srgb)])
+        {
+            if (map.texels.len() != map.width * map.height * 4L || map.width < 1L)
+            {
+                return Error("a material map whose texels don't match its size");
+            }
+            if (uploads.size < UPLOADS)
+            {
+                uploads = attempt device.buffer(UPLOADS, vk::BufferUsageFlags::TransferSrc, vulkan::Memory::Upload);
+            }
+            m.maps.append(attempt uploadTexture(device, map.width as uint32, map.height as uint32, format, map.texels, true, &uploads));
+        }
+        let set = materials.len();
+        for (b in Range(4L)) { materialSets.write(set, b as uint32, m.maps[b].view, samplers.material); }
+        if (m.cutout) { cutouts++; }
+        materials.append(take(m));
+        return set;
+    }
+
+    // Makes material `m` ground in three layers: itself, then `second` and `third`, mixed by the weights its meshes
+    // carry in their uvs (the second layer's in u, the third's in v; the first has what's left) where their height
+    // maps let them show, each tiled over the ground by its own uv scale from where it is (gbuffer.frag).
+    def layer(m: int64, second: int64, third: int64)
+    {
+        materials[m].layers = [second, third];
+    }
+
+    // ---- the target's size
+
+    // Sets the size frames render at: new targets for a new size, once the GPU is done with the old ones. Call it
+    // before recording a frame whose output has a new size.
+    def resize(width: uint32, height: uint32) -> Result<void>
+    {
+        if (width == targets.extent.width && height == targets.extent.height) { return; }
+        device.waitIdle();
+        targets = attempt makeTargets(device, width, height);
+        writePassSets();
+        return;
+    }
+
+    def writePassSets()
+    {
+        ssaoSet.write(0L, 0u, targets.depth.view, samplers.nearest);
+        ssaoSet.write(0L, 1u, targets.normal.view, samplers.nearest);
+        blurSet.write(0L, 0u, targets.occlusionRaw.view, samplers.linear);
+        lightingSet.write(0L, 0u, targets.depth.view, samplers.nearest);
+        lightingSet.write(0L, 1u, targets.normal.view, samplers.nearest);
+        lightingSet.write(0L, 2u, targets.albedo.view, samplers.nearest);
+        lightingSet.write(0L, 3u, targets.detail.view, samplers.nearest);
+        lightingSet.write(0L, 4u, targets.emissive.view, samplers.nearest);
+        lightingSet.write(0L, 5u, targets.occlusion.view, samplers.linear);
+        lightingSet.write(0L, 6u, shadowMoments.view, samplers.shadow);
+        lightingSet.write(0L, 7u, ltcInverses.view, samplers.linear);
+        lightingSet.write(0L, 8u, ltcAmplitudes.view, samplers.linear);
+        reflectionsSet.write(0L, 0u, targets.hdr.view, samplers.linear);
+        reflectionsSet.write(0L, 1u, targets.depth.view, samplers.nearest);
+        reflectionsSet.write(0L, 2u, targets.normal.view, samplers.nearest);
+        reflectionsSet.write(0L, 3u, targets.albedo.view, samplers.nearest);
+        reflectionsSet.write(0L, 4u, targets.detail.view, samplers.nearest);
+        reflectionsSet.write(0L, 5u, targets.occlusion.view, samplers.linear);
+        tonemapSet.write(0L, 0u, targets.reflected.view, samplers.nearest);
+        tonemapSet.write(0L, 1u, targets.bloomUp[0].view, samplers.linear);
+        for (i in Range(BLOOM_LEVELS))
+        {
+            bloomSet.write(i, 0u, i == 0L ? targets.reflected.view : targets.bloomDown[i - 1L].view, samplers.linear);
+            bloomSet.write(i, 1u, targets.bloomDown[i].view, samplers.linear);     // (unread)
+        }
+        for (i in Range(BLOOM_LEVELS - 1L))
+        {
+            let smaller = i + 1L == BLOOM_LEVELS - 1L ? targets.bloomDown[i + 1L].view : targets.bloomUp[i + 1L].view;
+            bloomSet.write(BLOOM_LEVELS + i, 0u, smaller, samplers.linear);
+            bloomSet.write(BLOOM_LEVELS + i, 1u, targets.bloomDown[i].view, samplers.linear);
+        }
+        fxaaSet.write(0L, 0u, targets.ldr.view, samplers.linear);
+    }
+
+    // ---- a frame
+
+    // Records a frame of the scene into `output`: a view of an image of the renderer's output format, in
+    // ColorAttachmentOptimal layout, as big as the size given to resize(). `slot` picks this frame's upload buffers,
+    // written now: frames in flight at once must use different ones (Presenter.slot()), and the GPU must be done
+    // with the last frame that used this one.
+    def render(cmd: vulkan::CommandBuffer&, scene: const Scene&, output: vk::ImageView, slot: int64)
+    {
+        stats = FrameStats{};
+        let aspect = targets.extent.width as float32 / targets.extent.height as float32;
+        stage(scene, aspect, slot);
+        let frameAddress = frameBuffers[slot].address();
+        let jointAddress = jointBuffers[slot].address();
+        let jointOffsets = stageJoints(scene, slot);
+
+        if (shadowsOn) { renderShadows(cmd, scene, frameAddress, jointAddress, jointOffsets); }
+        else
+        {
+            transition(cmd, shadowMoments, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+            for (c in Range(CASCADES))
+            {
+                beginRendering(cmd, shadowMoments.extent(), colorTarget(shadowMoments.layerViews[c], 1.0f, 1.0f), vk::ImageView{});
+                cmd.endRendering();
+            }
+            transition(cmd, shadowMoments, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        }
+        renderGBuffer(cmd, scene, frameAddress, jointAddress, jointOffsets);
+
+        // ambient occlusion, blurred
+        transition(cmd, targets.occlusionRaw, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        if (occlusionOn) { fullscreen(cmd, passes.ssao, ssaoSet.sets[0], targets.occlusionRaw.view, frameAddress); }
+        else
+        {
+            beginRendering(cmd, targets.extent, colorTarget(targets.occlusionRaw.view, 1.0f), vk::ImageView{});
+            cmd.endRendering();
+        }
+        transition(cmd, targets.occlusionRaw, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        transition(cmd, targets.occlusion, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        fullscreen(cmd, passes.blur, blurSet.sets[0], targets.occlusion.view, frameAddress);
+        transition(cmd, targets.occlusion, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+
+        // lighting into HDR, reflections, then the curve, then antialiasing into the output
+        transition(cmd, targets.hdr, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        fullscreen(cmd, passes.lighting, lightingSet.sets[0], targets.hdr.view, frameAddress);
+        transition(cmd, targets.hdr, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        transition(cmd, targets.reflected, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        fullscreen(cmd, passes.reflections, reflectionsSet.sets[0], targets.reflected.view, frameAddress,
+                   Vec4{reflectionsOn ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f});
+        transition(cmd, targets.reflected, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        renderBloom(cmd, scene.environment.bloom > 0.0f && bloomOn, frameAddress);
+        transition(cmd, targets.ldr, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        fullscreen(cmd, passes.tonemap, tonemapSet.sets[0], targets.ldr.view, frameAddress);
+        transition(cmd, targets.ldr, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        fullscreen(cmd, passes.fxaa, fxaaSet.sets[0], output, frameAddress);
+    }
+
+    // Bloom: the HDR image halved, and halved again, each level blurred on the way (bloom_down.frag), then back up,
+    // each level adding the smaller one, spread (bloom_up.frag); the tone mapping mixes in the largest. Without it,
+    // the largest is cleared, for the tone mapping to read nothing from.
+    def renderBloom(cmd: vulkan::CommandBuffer&, on: bool, frame: uint64)
+    {
+        if (!on)
+        {
+            transition(cmd, targets.bloomUp[0], vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+            beginRendering(cmd, targets.bloomUp[0].extent(), colorTarget(targets.bloomUp[0].view), vk::ImageView{});
+            cmd.endRendering();
+            transition(cmd, targets.bloomUp[0], vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+            return;
+        }
+        for (i in Range(BLOOM_LEVELS))
+        {
+            levelPass(cmd, passes.bloomDown, bloomSet.sets[i], targets.bloomDown[i], frame, Vec4{i == 0L ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f});
+        }
+        for (k in Range(BLOOM_LEVELS - 1L))
+        {
+            let i = BLOOM_LEVELS - 2L - k;
+            levelPass(cmd, passes.bloomUp, bloomSet.sets[BLOOM_LEVELS + i], targets.bloomUp[i], frame, Vec4{});
+        }
+    }
+
+    // A screen-wide pass into all of `target` (of any size), left ready to be read.
+    def levelPass(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, target: const Texture&, frame: uint64,
+                  params: Vec4)
+    {
+        transition(cmd, target, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        beginRendering(cmd, target.extent(), colorTarget(target.view), vk::ImageView{});
+        bind(cmd, p);
+        bindSet(cmd, p, set);
+        push<DrawConstants>(cmd, p, DrawConstants{Mat4::identity(), frame, 0ul, params});
+        cmd.draw(3u);
+        cmd.endRendering();
+        transition(cmd, target, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+    }
+
+    // StageLightData: the frame's camera, lights and cascades, into this slot's FrameData buffer. (A scene with no
+    // camera is seen from the origin, looking along +z.)
+    def stage(scene: const Scene&, aspect: float32, slot: int64)
+    {
+        var f: FrameData;
+        var camera = Camera{};
+        var eye = Transform{};
+        match scene.camera()
+        {
+            Some(c) => { eye = c.0; camera = c.1; },
+            None => {},
+        }
+        let forward = eye.forward();
+        f.view = Mat4::lookAt(eye.position, eye.position + forward, eye.up());
+        f.projection = Mat4::perspective(camera.fovY, aspect, camera.near, camera.far);
+        f.inverseView = f.view.inverse();
+        f.inverseProjection = f.projection.inverse();
+        f.cameraPosition = vec4(eye.position, 1.0f);
+        let env = scene.environment;
+        f.params = Vec4{camera.near, camera.far, scene.time, env.exposure};
+        f.fog = Vec4{env.fogStart, env.fogEnd, env.fogThickness, env.ambient};
+        f.skyColor = vec4(env.sky, env.skyBrightness);
+        f.horizonColor = vec4(env.horizon, 1.0f);
+        f.groundColor = vec4(env.ground, 1.0f);
+        f.shadowParams = Vec4{0.35f, 0.00002f, 0.15f, 1.0f};
+
+        var dirs = 0L;
+        for (e in scene.world: has[DirectionalLight])
+        {
+            if (dirs == MAX_DIR_LIGHTS) { break; }
+            f.dirLights[dirs] = GpuDirLight{vec4(normalize(e.direction), 0.0f), vec4(e.color, e.intensity)};
+            dirs++;
+        }
+        // the point lights whose reach is in view (where their light fades to nothing: see lighting.frag), the nearest
+        // first
+        let clip = f.projection * f.view;
+        var byDistance: List<(float32, int64)>;
+        var bulbs: List<GpuPointLight>;
+        for (e in scene.world: has[Transform, PointLight])
+        {
+            let r = e.radius * maxf(sqrtf(maxf(e.intensity, 0.0f) / 0.05f) - 1.0f, 0.0f);
+            let reach = Vec3{r, r, r};
+            if (!inView(clip, Mat4::identity(), AABB{e.position - reach, e.position + reach}, true)) { continue; }
+            byDistance.append((distance(e.position, eye.position), bulbs.len()));
+            bulbs.append(GpuPointLight{vec4(e.position, e.radius), vec4(e.color, e.intensity)});
+        }
+        sortBy(byDistance, (a, b) => a.0 < b.0);
+        let points = byDistance.len() < MAX_POINT_LIGHTS ? byDistance.len() : MAX_POINT_LIGHTS;
+        for (i in Range(points)) { f.pointLights[i] = bulbs[byDistance[i].1]; }
+        var spots = 0L;
+        for (e in scene.world: has[Transform, SpotLight])
+        {
+            if (spots == MAX_SPOT_LIGHTS) { break; }
+            f.spotLights[spots] = GpuSpotLight{vec4(e.position, e.radius), vec4(e.forward(), 0.0f), vec4(e.color, e.intensity),
+                                               Vec4{e.aperture, e.sharpness, 0.0f, 0.0f}};
+            spots++;
+        }
+        f.counts = Vec4{dirs as float32, points as float32, spots as float32, parallaxSteps};
+        // the area lights whose reach is in view, the nearest first
+        var nearest: List<(float32, int64)>;
+        var lit: List<GpuAreaLight>;
+        for (e in scene.world: has[Transform, AreaLight])
+        {
+            let reach = Vec3{e.range, e.range, e.range};
+            if (!inView(clip, Mat4::identity(), AABB{e.position - reach, e.position + reach}, true)) { continue; }
+            nearest.append((distance(e.position, eye.position), lit.len()));
+            lit.append(GpuAreaLight{vec4(e.position, e.range), vec4(e.right() * (e.width * 0.5f), e.twoSided ? 1.0f : 0.0f),
+                                    vec4(e.up() * (e.height * 0.5f), 0.0f), vec4(e.color, e.intensity)});
+        }
+        sortBy(nearest, (a, b) => a.0 < b.0);
+        let areas = !rectanglesOn ? 0L : nearest.len() < MAX_AREA_LIGHTS ? nearest.len() : MAX_AREA_LIGHTS;
+        for (i in Range(areas)) { f.areaLights[i] = lit[nearest[i].1]; }
+        f.extra = Vec4{areas as float32, bloomOn ? env.bloom : 0.0f, 0.0f, 0.0f};
+
+        let sunDir = dirs > 0L ? xyz(f.dirLights[0].direction) : Vec3{0.0f, -1.0f, 0.0f};
+        let (matrices, splits) = cascades(f.inverseView, camera, aspect, sunDir, shadowDistance);
+        for (c in Range(CASCADES)) { f.cascadeViewProjection[c] = matrices[c]; }
+        f.cascadeSplits = splits;
+        cameraClip = f.projection * f.view;
+        cascadeClip = matrices;
+        cascadeTexel.clear();
+        for (m in matrices) { cascadeTexel.append(texelOf(m)); }
+        cameraAt = eye.position;
+        pixelSpread = 2.0f * tanf(camera.fovY * 0.5f) / targets.extent.height as float32;
+        frameBuffers[slot].put<FrameData>(f);
+    }
+
+    // Every rigged model's joint matrices, one after another in this slot's joints buffer; per rigged model, where
+    // its matrices start (counted in matrices), in the order the scene's loops meet them. Models that don't fit in
+    // the buffer's MAX_JOINT_MATRICES get -1, and aren't drawn.
+    def stageJoints(scene: const Scene&, slot: int64) -> List<int64>
+    {
+        var all: List<Mat4>;
+        var offsets: List<int64>;
+        for (e in scene.world: has[RiggedModel])
+        {
+            let k = meshes[e.mesh].skeleton;
+            if (all.len() + skeletons[k].len() > MAX_JOINT_MATRICES)
+            {
+                offsets.append(-1L);
+                continue;
+            }
+            offsets.append(all.len());
+            var skinning = skeletons[k].rest();
+            scene.animators[e.animator].skin(skeletons[k], skinning);
+            all.extend(skinning);
+        }
+        if (all.len() > 0L) { jointBuffers[slot].write<Mat4>(all); }
+        stats.joints = all.len();
+        return offsets;
+    }
+
+    def drawMesh(cmd: vulkan::CommandBuffer&, p: const Pipeline&, mesh: const GpuMesh&, constants: DrawConstants)
+    {
+        push<DrawConstants>(cmd, p, constants);
+        cmd.bindVertices(0u, mesh.vertices);
+        cmd.bindIndices(mesh.indices);
+        cmd.drawIndexed(mesh.count);
+    }
+
+    // Draws a static mesh, or its coarser version `level` (-1 for itself); how many triangles that was.
+    // Whether what `world` puts `bounds` around is farther from the camera than `reach` (when that's above 0).
+    def beyond(reach: float32, world: const Mat4&, bounds: const AABB&) -> bool
+    {
+        return reach > 0.0f && distanceTo(cameraAt, world, bounds) > reach;
+    }
+
+    def drawLevel(cmd: vulkan::CommandBuffer&, p: const Pipeline&, mesh: const GpuMesh&, level: int64, constants: DrawConstants) -> int64
+    {
+        if (level < 0L)
+        {
+            drawMesh(cmd, p, mesh, constants);
+            return (mesh.count / 3u) as int64;
+        }
+        let coarse = &mesh.coarser[level];
+        push<DrawConstants>(cmd, p, constants);
+        cmd.bindVertices(0u, coarse.vertices);
+        cmd.bindIndices(coarse.indices);
+        cmd.drawIndexed(coarse.count);
+        return (coarse.count / 3u) as int64;
+    }
+
+    def renderShadows(cmd: vulkan::CommandBuffer&, scene: const Scene&, frame: uint64, joints: uint64, offsets: const List<int64>&)
+    {
+        // (with the sun down, nothing to cast: the cascades only cleared, to no shadow)
+        var sunUp = false;
+        for (e in scene.world: has[DirectionalLight])
+        {
+            sunUp = e.intensity > 0.0f;
+            break;
+        }
+        transition(cmd, shadowMoments, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        for (c in Range(CASCADES))
+        {
+            transition(cmd, shadowDepth, vk::ImageLayout::Undefined, vk::ImageLayout::DepthAttachmentOptimal);
+            beginRendering(cmd, shadowMoments.extent(), colorTarget(shadowMoments.layerViews[c], 1.0f, 1.0f), shadowDepth.view);
+            if (!sunUp)
+            {
+                cmd.endRendering();
+                continue;
+            }
+            // what is solid, then what is cut out (with its material, whose alpha says where it is)
+            for (cutout in [false, true])
+            {
+                if (cutout && cutouts == 0L) { continue; }
+                let p = cutout ? &passes.shadowCutout : &passes.shadow;
+                bind(cmd, *p);
+                for (e in scene.world: has[Transform, Model])
+                {
+                    if (!e.castsShadows || materials[e.material].cutout != cutout) { continue; }
+                    let world = e.matrix();
+                    // (only the box's sides: what is in front of or behind it still casts into it, its depth clamped;
+                    // and nothing farther off than it's drawn)
+                    if (cullingOn && (!inView(cascadeClip[c], world, meshes[e.mesh].bounds, false) || beyond(e.reach, world, meshes[e.mesh].bounds)))
+                    {
+                        stats.culled++;
+                        continue;
+                    }
+                    if (cutout) { bindSets(cmd, *p, [materialSets.sets[e.material]]); }
+                    let constants = DrawConstants{world, frame, 0ul, Vec4{0.0f, 0.0f, cutout ? materials[e.material].uvScale : 1.0f,
+                                                                          c as float32}};
+                    // (cells up to two texels wide: the shadows' blur spreads over more; none for what is cut out,
+                    // whose coarser versions' uvs, averaged, would no longer say where it is)
+                    let level = coarserOn && !cutout ? coarsestFor(meshes[e.mesh], world, cascadeTexel[c] * 2.0f) : -1L;
+                    stats.shadowTriangles += drawLevel(cmd, *p, meshes[e.mesh], level, constants);
+                    stats.shadowDraws++;
+                }
+            }
+            bind(cmd, passes.shadowSkinned);
+            var i = 0L;
+            for (e in scene.world: has[Transform, RiggedModel])
+            {
+                let offset = offsets[i];
+                i++;
+                if (offset < 0L) { continue; }
+                let at = joints + (offset * sizeof(Mat4)) as uint64;
+                drawMesh(cmd, passes.shadowSkinned, meshes[e.mesh], DrawConstants{e.matrix(), frame, at, Vec4{0.0f, 0.0f, 1.0f, c as float32}});
+                stats.shadowDraws++;
+                stats.shadowTriangles += (meshes[e.mesh].count / 3u) as int64;
+            }
+            cmd.endRendering();
+        }
+        transition(cmd, shadowMoments, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+    }
+
+    def renderGBuffer(cmd: vulkan::CommandBuffer&, scene: const Scene&, frame: uint64, joints: uint64, offsets: const List<int64>&)
+    {
+        for (t in [targets.normal.image, targets.albedo.image, targets.detail.image, targets.emissive.image])
+        {
+            transition(cmd, t, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u},
+                       vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+        }
+        transition(cmd, targets.depth, vk::ImageLayout::Undefined, vk::ImageLayout::DepthAttachmentOptimal);
+        let colors = [Attachment{targets.normal.view, vulkan::Color{0.0f, 0.0f, 0.0f, 0.0f}},
+                      Attachment{targets.albedo.view, vulkan::Color{0.0f, 0.0f, 0.0f, 0.0f}},
+                      Attachment{targets.detail.view, vulkan::Color{1.0f, 0.0f, 1.0f, 1.0f}},
+                      Attachment{targets.emissive.view, vulkan::Color{0.0f, 0.0f, 0.0f, 0.0f}}];
+        beginRendering(cmd, targets.extent, colors, targets.depth.view);
+        // what is solid, then what is cut out (behind the solid, much of it fails the depth test early)
+        for (cutout in [false, true])
+        {
+            if (cutout && cutouts == 0L) { continue; }
+            let p = cutout ? &passes.gbufferCutout : &passes.gbuffer;
+            bind(cmd, *p);
+            for (e in scene.world: has[Transform, Model])
+            {
+                let m = e.material;
+                if (materials[m].cutout != cutout) { continue; }
+                let world = e.matrix();
+                if (cullingOn && (!inView(cameraClip, world, meshes[e.mesh].bounds, true) || beyond(e.reach, world, meshes[e.mesh].bounds)))
+                {
+                    stats.culled++;
+                    continue;
+                }
+                let layered = materials[m].layers.len() == 2L;
+                let second = layered ? materials[m].layers[0] : m;
+                let third = layered ? materials[m].layers[1] : m;
+                bindSets(cmd, *p, [materialSets.sets[m], materialSets.sets[second], materialSets.sets[third]]);
+                // far off, a coarser version whose cells are at most a pixel and a half wide (not of what is cut out)
+                let level = coarserOn && !cutout && meshes[e.mesh].coarser.len() > 0L ?
+                            coarsestFor(meshes[e.mesh], world, distanceTo(cameraAt, world, meshes[e.mesh].bounds) * pixelSpread * 1.5f) : -1L;
+                stats.triangles += drawLevel(cmd, *p, meshes[e.mesh], level,
+                         DrawConstants{world, frame, 0ul, Vec4{materials[m].emission, parallaxOn ? materials[m].parallax : 0.0f, materials[m].uvScale,
+                                                               materials[m].flow}, Vec4{materials[m].wetBelow, materials[m].wetBand, materials[m].variation, 0.0f},
+                                       Vec4{materials[second].uvScale, materials[third].uvScale, layered ? 1.0f : 0.0f, 0.0f}});
+                stats.draws++;
+            }
+        }
+        bind(cmd, passes.gbufferSkinned);
+        var i = 0L;
+        for (e in scene.world: has[Transform, RiggedModel])
+        {
+            let m = e.material;
+            bindSets(cmd, passes.gbufferSkinned, [materialSets.sets[m], materialSets.sets[m], materialSets.sets[m]]);
+            let offset = offsets[i];
+            i++;
+            if (offset < 0L) { continue; }
+            let at = joints + (offset * sizeof(Mat4)) as uint64;
+            drawMesh(cmd, passes.gbufferSkinned, meshes[e.mesh],
+                     DrawConstants{e.matrix(), frame, at, Vec4{materials[m].emission, 0.0f, materials[m].uvScale, 0.0f}});
+            stats.draws++;
+            stats.triangles += (meshes[e.mesh].count / 3u) as int64;
+        }
+        cmd.endRendering();
+        for (t in [targets.normal.image, targets.albedo.image, targets.detail.image, targets.emissive.image])
+        {
+            transition(cmd, t, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u},
+                       vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        }
+        transition(cmd, targets.depth, vk::ImageLayout::DepthAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+    }
+
+    // A pass over the whole screen into `target`, reading `set` (and `params`, as the draw's material).
+    def fullscreen(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, target: vk::ImageView, frame: uint64,
+                   params: Vec4 = Vec4{})
+    {
+        beginRendering(cmd, targets.extent, colorTarget(target), vk::ImageView{});
+        bind(cmd, p);
+        bindSet(cmd, p, set);
+        push<DrawConstants>(cmd, p, DrawConstants{Mat4::identity(), frame, 0ul, params});
+        cmd.draw(3u);
+        cmd.endRendering();
+    }
+}
+
+// ---- making one
+
+// The bytes of floats, as an image's texels.
+def bytesOf(values: const List<float32>&) -> List<uint8>
+{
+    var out = List<uint8>::filled(0 as uint8, values.len() * 4L);
+    for (i in Range(values.len()))
+    {
+        var v = values[i];
+        let b = &v as uint8*;
+        for (k in Range(4L)) { out[i * 4L + k] = b[k]; }
+    }
+    return out;
+}
+
+def shader(device: const vulkan::Device&, dir: const String&, name: const String&) -> Result<vulkan::Shader>
+{
+    return attempt device.shaderFile(dir + name + ".spv") else "loading a shader (run build-shaders.sh?)";
+}
+
+def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Format, materialLayout: vk::DescriptorSetLayout,
+               ssaoLayout: vk::DescriptorSetLayout, blurLayout: vk::DescriptorSetLayout,
+               lightingLayout: vk::DescriptorSetLayout, reflectionsLayout: vk::DescriptorSetLayout,
+               tonemapLayout: vk::DescriptorSetLayout, fxaaLayout: vk::DescriptorSetLayout,
+               bloomLayout: vk::DescriptorSetLayout) -> Result<Passes>
+{
+    let gbufferVert = attempt shader(device, dir, "gbuffer.vert");
+    let gbufferSkinnedVert = attempt shader(device, dir, "gbuffer_skinned.vert");
+    let gbufferFrag = attempt shader(device, dir, "gbuffer.frag");
+    let gbufferCutoutFrag = attempt shader(device, dir, "gbuffer_cutout.frag");
+    let shadowVert = attempt shader(device, dir, "shadow.vert");
+    let shadowSkinnedVert = attempt shader(device, dir, "shadow_skinned.vert");
+    let shadowFrag = attempt shader(device, dir, "shadow.frag");
+    let shadowCutoutVert = attempt shader(device, dir, "shadow_cutout.vert");
+    let shadowCutoutFrag = attempt shader(device, dir, "shadow_cutout.frag");
+    let screen = attempt shader(device, dir, "fullscreen.vert");
+    let ssaoFrag = attempt shader(device, dir, "ssao.frag");
+    let blurFrag = attempt shader(device, dir, "blur.frag");
+    let lightingFrag = attempt shader(device, dir, "lighting.frag");
+    let reflectionsFrag = attempt shader(device, dir, "reflections.frag");
+    let tonemapFrag = attempt shader(device, dir, "tonemap.frag");
+    let fxaaFrag = attempt shader(device, dir, "fxaa.frag");
+    let bloomDownFrag = attempt shader(device, dir, "bloom_down.frag");
+    let bloomUpFrag = attempt shader(device, dir, "bloom_up.frag");
+
+    let push = sizeof(DrawConstants) as uint32;
+    let gbufferFormats = [vk::Format::R16G16B16A16Sfloat, vk::Format::R8G8B8A8Srgb, vk::Format::R8G8B8A8Unorm,
+                          vk::Format::R16G16B16A16Sfloat];
+    let staticVertex = sizeof(StaticVertex) as uint32;
+    let skinnedVertex = sizeof(SkinnedVertex) as uint32;
+    let geometry = (vertex: vk::ShaderModule, fragment: vk::ShaderModule, formats: const List<vk::Format>&, skinned: bool,
+                    sets: List<vk::DescriptorSetLayout>, shadow: bool, uv: bool) => {
+        // (a shadow pass reads only positions, and uvs if it cuts out, and clamps casters nearer than its box to the
+        // near plane instead of losing them: the box need only hold the receivers, however tall what casts onto them)
+        let (bindings, attributes) = vertexInput(skinned ? skinnedVertex : staticVertex, skinned, shadow, uv);
+        return PipelineDesc{vertex: vertex, fragment: fragment, colorFormats: formats, depthFormat: vk::Format::D32Sfloat,
+                            depthCompare: vk::CompareOp::Less, depthClamp: shadow, bindings: bindings,
+                            attributes: attributes, pushConstantBytes: push, setLayouts: sets};
+    };
+    let screenPass = (fragment: vk::ShaderModule, format: vk::Format, set: vk::DescriptorSetLayout) => {
+        return PipelineDesc{vertex: screen.raw, fragment: fragment, colorFormats: [format], pushConstantBytes: push,
+                            setLayouts: [set]};
+    };
+    return Passes{
+        // (three material sets: a layered ground's three layers; anything else binds its own three times)
+        attempt pipeline(device, geometry(gbufferVert.raw, gbufferFrag.raw, gbufferFormats, false, [materialLayout, materialLayout, materialLayout], false, false)),
+        attempt pipeline(device, geometry(gbufferSkinnedVert.raw, gbufferFrag.raw, gbufferFormats, true, [materialLayout, materialLayout, materialLayout], false, false)),
+        attempt pipeline(device, geometry(shadowVert.raw, shadowFrag.raw, [vk::Format::R32G32Sfloat], false, List<vk::DescriptorSetLayout>(), true, false)),
+        attempt pipeline(device, geometry(shadowSkinnedVert.raw, shadowFrag.raw, [vk::Format::R32G32Sfloat], true, List<vk::DescriptorSetLayout>(), true, false)),
+        attempt pipeline(device, screenPass(ssaoFrag.raw, vk::Format::R8Unorm, ssaoLayout)),
+        attempt pipeline(device, screenPass(blurFrag.raw, vk::Format::R8Unorm, blurLayout)),
+        attempt pipeline(device, screenPass(lightingFrag.raw, vk::Format::R16G16B16A16Sfloat, lightingLayout)),
+        attempt pipeline(device, screenPass(reflectionsFrag.raw, vk::Format::R16G16B16A16Sfloat, reflectionsLayout)),
+        attempt pipeline(device, screenPass(tonemapFrag.raw, vk::Format::R8G8B8A8Srgb, tonemapLayout)),
+        attempt pipeline(device, screenPass(fxaaFrag.raw, output, fxaaLayout)),
+        attempt pipeline(device, geometry(gbufferVert.raw, gbufferCutoutFrag.raw, gbufferFormats, false, [materialLayout, materialLayout, materialLayout], false, false)),
+        attempt pipeline(device, geometry(shadowCutoutVert.raw, shadowCutoutFrag.raw, [vk::Format::R32G32Sfloat], false, [materialLayout], true, true)),
+        attempt pipeline(device, screenPass(bloomDownFrag.raw, vk::Format::R16G16B16A16Sfloat, bloomLayout)),
+        attempt pipeline(device, screenPass(bloomUpFrag.raw, vk::Format::R16G16B16A16Sfloat, bloomLayout))};
+}
+
+// A renderer drawing into images of `output` format, `width` by `height` to start with, with the shaders' SPIR-V
+// in `shaderDir`.
+def makeRenderer(device: const vulkan::Device&, output: vk::Format, width: uint32, height: uint32,
+                 shaderDir: const String&) -> Result<Renderer>
+{
+    let materialSets = attempt descriptors(device, 4u, MAX_MATERIALS);
+    let ssaoSet = attempt descriptors(device, 2u);
+    let blurSet = attempt descriptors(device, 1u);
+    let lightingSet = attempt descriptors(device, 9u);
+    let reflectionsSet = attempt descriptors(device, 6u);
+    let tonemapSet = attempt descriptors(device, 2u);
+    let bloomSet = attempt descriptors(device, 2u, (2L * BLOOM_LEVELS - 1L) as uint32);
+    let fxaaSet = attempt descriptors(device, 1u);
+    let passes = attempt makePasses(device, shaderDir, output, materialSets.layout, ssaoSet.layout, blurSet.layout,
+                                    lightingSet.layout, reflectionsSet.layout, tonemapSet.layout, fxaaSet.layout, bloomSet.layout);
+    let samplers = Samplers{attempt sampler(device, true, false), attempt sampler(device, false, false),
+                            attempt sampler(device, true, true, 8.0f), attempt sampler(device, true, false, 1.0f, true)};
+    let moments = attempt texture(device, SHADOW_SIZE, SHADOW_SIZE, vk::Format::R32G32Sfloat,
+                                  vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::Sampled, 1u, CASCADES as uint32);
+    let shadowDepth = attempt texture(device, SHADOW_SIZE, SHADOW_SIZE, vk::Format::D32Sfloat, vk::ImageUsageFlags::DepthStencilAttachment);
+    var frames: List<vulkan::Buffer>;
+    var joints: List<vulkan::Buffer>;
+    for (i in Range(2L))
+    {
+        frames.append(attempt device.buffer(sizeof(FrameData) as uint64, vk::BufferUsageFlags::ShaderDeviceAddress, vulkan::Memory::Upload));
+        joints.append(attempt device.buffer((MAX_JOINT_MATRICES * sizeof(Mat4)) as uint64, vk::BufferUsageFlags::ShaderDeviceAddress,
+                                            vulkan::Memory::Upload));
+    }
+    var out = Renderer{device, output, passes, samplers, materialSets, ssaoSet, blurSet, lightingSet, reflectionsSet, tonemapSet, bloomSet, fxaaSet,
+                       attempt makeTargets(device, width, height), moments, shadowDepth, frames, joints};
+    // the area lights' table, as two 64x64 images of four floats
+    let table = attempt readTable(shaderDir + "ltc.bin");
+    let size = LTC_SIZE as uint32;
+    out.ltcInverses = attempt uploadTexture(device, size, size, vk::Format::R32G32B32A32Sfloat, bytesOf(table.inverses), false);
+    out.ltcAmplitudes = attempt uploadTexture(device, size, size, vk::Format::R32G32B32A32Sfloat, bytesOf(table.amplitudes), false);
+    out.writePassSets();
+    return out;
+}
+
+// ---- the sun's cascades (Scene::UpdateDirectionalLights)
+
+// How wide a texel of the shadow map that a cascade's matrix (cascades' orthographic ones) draws into is: its first
+// row is the light's right, over the box's half-width.
+def texelOf(clip: const Mat4&) -> float32
+{
+    let across = length(Vec3{clip.m[0], clip.m[4], clip.m[8]});
+    return across > 0.0f ? 2.0f / (across * SHADOW_SIZE as float32) : 0.0f;
+}
+
+// Which of a mesh's coarser versions to draw where nothing narrower than `widest` shows: the coarsest whose cells,
+// as `world` scales them, are no wider; -1 for the mesh itself.
+def coarsestFor(mesh: const GpuMesh&, world: const Mat4&, widest: float32) -> int64
+{
+    var scale = 0.0f;
+    for (k in Range(3L)) { scale = maxf(scale, length(xyz(world.column(k)))); }
+    var out = -1L;
+    for (i in Range(mesh.coarser.len())) { if (mesh.coarser[i].cell * scale <= widest) { out = i; } }
+    return out;
+}
+
+// How far `p` is from the nearest point of `bounds` placed by `world` (the box around its corners): 0 inside it.
+def distanceTo(p: Vec3, world: const Mat4&, bounds: const AABB&) -> float32
+{
+    var box: AABB;
+    for (k in Range(8L))
+    {
+        box.enclose(world.transformPoint(Vec3{(k & 1L) != 0L ? bounds.hi.x : bounds.lo.x, (k & 2L) != 0L ? bounds.hi.y : bounds.lo.y,
+                                              (k & 4L) != 0L ? bounds.hi.z : bounds.lo.z}));
+    }
+    let d = maxv(maxv(box.lo - p, p - box.hi), Vec3{});
+    return length(d);
+}
+
+// Whether any of `bounds` (a mesh's, placed by `world`) may be in the view `clip` (a view-projection) sees: false
+// only when all 8 of its corners are beyond one of the view's sides (and, with `depth`, its near or far plane).
+def inView(clip: const Mat4&, world: const Mat4&, bounds: const AABB&, depth: bool) -> bool
+{
+    if (bounds.isEmpty()) { return false; }
+    let m = clip * world;
+    var outside = [0, 0, 0, 0, 0, 0];         // left, right, below, above, before near, past far
+    for (k in Range(8L))
+    {
+        let p = Vec3{(k & 1L) != 0L ? bounds.hi.x : bounds.lo.x, (k & 2L) != 0L ? bounds.hi.y : bounds.lo.y,
+                     (k & 4L) != 0L ? bounds.hi.z : bounds.lo.z};
+        let q = m * Vec4{p.x, p.y, p.z, 1.0f};
+        if (q.x < -q.w) { outside[0] += 1; }
+        if (q.x > q.w) { outside[1] += 1; }
+        if (q.y < -q.w) { outside[2] += 1; }
+        if (q.y > q.w) { outside[3] += 1; }
+        if (q.z < 0.0f) { outside[4] += 1; }
+        if (q.z > q.w) { outside[5] += 1; }
+    }
+    for (i in Range(depth ? 6L : 4L)) { if (outside[i] == 8) { return false; } }
+    return true;
+}
+
+// Where each cascade ends, from the camera: between even steps and a geometric series (which spends more of the
+// shadow map near the camera, where Flame's even split left it blurry).
+def cascadeSplits(near: float32, far: float32) -> List<float32>
+{
+    var out: List<float32>;
+    let lambda = 0.8f;
+    for (i in Range(CASCADES))
+    {
+        let p = (i + 1L) as float32 / CASCADES as float32;
+        let log = near * powf(far / near, p);
+        let even = near + (far - near) * p;
+        out.append(lerpf(even, log, lambda));
+    }
+    return out;
+}
+
+// For each cascade, the light's view and projection around that slice of the camera's view: an orthographic box
+// around the sphere holding the slice's corners (so it doesn't change size as the camera turns), moved in steps of a
+// shadow map texel (so it doesn't shimmer as the camera moves), reaching CASCADE_BIAS behind it for casters (and,
+// where the device clamps depth, the shadow passes flatten those further off onto its near side).
+def cascades(inverseView: const Mat4&, camera: Camera, aspect: float32, sunDirection: Vec3,
+             shadowDistance: float32 = 140.0f) -> (List<Mat4>, Vec4)
+{
+    let far = minf(camera.far, shadowDistance);
+    let splits = cascadeSplits(camera.near, far);
+    let tanY = tanf(camera.fovY * 0.5f);
+    let tanX = tanY * aspect;
+    let dir = normalize(sunDirection);
+    let up = absf(dir.y) > 0.99f ? Vec3{0.0f, 0.0f, 1.0f} : Vec3{0.0f, 1.0f, 0.0f};
+    let lightBasis = Mat4::lookAt(Vec3{}, dir, up);
+    var out: List<Mat4>;
+    var previous = camera.near;
+    for (i in Range(CASCADES))
+    {
+        let farZ = splits[i];
+        var center = Vec3{};
+        var corners: List<Vec3>;
+        for (z in [previous, farZ])
+        {
+            for (s in [Vec2{-1.0f, -1.0f}, Vec2{1.0f, -1.0f}, Vec2{1.0f, 1.0f}, Vec2{-1.0f, 1.0f}])
+            {
+                let p = inverseView.transformPoint(Vec3{s.x * tanX * z, s.y * tanY * z, z});
+                corners.append(p);
+                center = center + p;
+            }
+        }
+        center = center / 8.0f;
+        var radius = 0.0f;
+        for (p in corners) { radius = maxf(radius, distance(p, center)); }
+        radius = (radius * 16.0f + 1.0f) as int64 as float32 / 16.0f;
+        // snap the center to the shadow map's texels, in the light's frame
+        let texel = radius * 2.0f / SHADOW_SIZE as float32;
+        var local = lightBasis.transformPoint(center);
+        local = Vec3{(local.x / texel) as int64 as float32 * texel, (local.y / texel) as int64 as float32 * texel, local.z};
+        let snapped = lightBasis.inverse().transformPoint(local);
+        let eye = snapped - dir * (radius + CASCADE_BIAS);
+        let view = Mat4::lookAt(eye, snapped, up);
+        let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.0f, radius * 2.0f + CASCADE_BIAS);
+        out.append(projection * view);
+        previous = farZ;
+    }
+    return (out, Vec4{splits[0], splits[1], splits[2], splits[3]});
+}
+
+test "cascade splits grow, and the last reaches the shadow distance"
+{
+    let s = cascadeSplits(0.1f, 140.0f);
+    expectEq(s.len(), CASCADES);
+    for (i in Range(CASCADES - 1L)) { expect(s[i] < s[i + 1L]); }
+    expect(near(s[CASCADES - 1L], 140.0f));
+}
+
+test "each cascade holds the slice of the view it covers"
+{
+    let camera = Camera{1.2f, 0.1f, 200.0f};
+    let view = Mat4::lookAt(Vec3{3.0f, 2.0f, -4.0f}, Vec3{0.0f, 1.0f, 5.0f}, Vec3{0.0f, 1.0f, 0.0f});
+    let (matrices, splits) = cascades(view.inverse(), camera, 1.6f, Vec3{0.4f, -1.0f, 0.3f});
+    // a point straight ahead, in the middle of the second cascade's range, falls inside its box
+    let depth = (splits.x + splits.y) * 0.5f;
+    let p = view.inverse().transformPoint(Vec3{0.0f, 0.0f, depth});
+    let q = matrices[1].transformPoint(p);
+    expect(absf(q.x) <= 1.0f && absf(q.y) <= 1.0f && q.z >= 0.0f && q.z <= 1.0f);
+}
+
+test "a coarser version of a mesh stands in where its cells are no wider than what shows"
+{
+    let box = Mat4::orthographic(-5.0f, 5.0f, -5.0f, 5.0f, 0.0f, 10.0f) *
+              Mat4::lookAt(Vec3{1.0f, 8.0f, 2.0f}, Vec3{0.0f, 0.0f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f});
+    expect(near(texelOf(box) * SHADOW_SIZE as float32, 10.0f));
+    let camera = Camera{1.2f, 0.1f, 200.0f};
+    let view = Mat4::lookAt(Vec3{3.0f, 2.0f, -4.0f}, Vec3{0.0f, 1.0f, 5.0f}, Vec3{0.0f, 1.0f, 0.0f});
+    let (matrices, splits) = cascades(view.inverse(), camera, 1.6f, Vec3{0.4f, -1.0f, 0.3f});
+    for (i in Range(CASCADES - 1L)) { expect(texelOf(matrices[i]) < texelOf(matrices[i + 1L])); }
+    var mesh: GpuMesh;
+    for (cell in [0.02f, 0.04f, 0.08f])
+    {
+        var level: GpuLevel;
+        level.cell = cell;
+        mesh.coarser.append(level);
+    }
+    expectEq(coarsestFor(mesh, Mat4::identity(), 0.019f), -1L);
+    expectEq(coarsestFor(mesh, Mat4::identity(), 0.02f), 0L);
+    expectEq(coarsestFor(mesh, Mat4::identity(), 0.2f), 2L);
+    expectEq(coarsestFor(mesh, Mat4::scale(Vec3{4.0f, 4.0f, 4.0f}), 0.2f), 1L);     // its cells 4 times as wide
+    // how far the camera is from a placed box
+    var cube: AABB;
+    cube.enclose(Vec3{-1.0f, -1.0f, -1.0f});
+    cube.enclose(Vec3{1.0f, 1.0f, 1.0f});
+    let at = Mat4::trs(Vec3{10.0f, 0.0f, 0.0f}, Quat::identity(), Vec3{2.0f, 2.0f, 2.0f});
+    expect(near(distanceTo(Vec3{0.0f, 0.0f, 0.0f}, at, cube), 8.0f));
+    expect(near(distanceTo(Vec3{10.0f, 1.0f, 0.0f}, at, cube), 0.0f));
+}
+
+test "a shadow pass reads only positions, and the uvs too of what is cut out"
+{
+    let solid = vertexInput(sizeof(StaticVertex) as uint32, false, true).1;
+    let cut = vertexInput(sizeof(StaticVertex) as uint32, false, true, true).1;
+    let full = vertexInput(sizeof(StaticVertex) as uint32, false).1;
+    expectEq(solid.len(), 1L);
+    expect(cut.len() == 2L && cut[1].location == 4u && cut[1].offset == 48u);
+    expectEq(full.len(), 5L);
+}
+
+test "culling keeps what the camera may see and skips what is behind it, beside it or past its far plane"
+{
+    let view = Mat4::lookAt(Vec3{0.0f, 1.0f, 0.0f}, Vec3{0.0f, 1.0f, 1.0f}, Vec3{0.0f, 1.0f, 0.0f});
+    let clip = Mat4::perspective(1.2f, 1.6f, 0.1f, 100.0f) * view;
+    let box = AABB{Vec3{-1.0f, -1.0f, -1.0f}, Vec3{1.0f, 1.0f, 1.0f}};
+    expect(inView(clip, Mat4::translate(Vec3{0.0f, 1.0f, 10.0f}), box, true));         // ahead
+    expect(!inView(clip, Mat4::translate(Vec3{0.0f, 1.0f, -10.0f}), box, true));       // behind
+    expect(!inView(clip, Mat4::translate(Vec3{40.0f, 1.0f, 10.0f}), box, true));       // far off to the side
+    expect(!inView(clip, Mat4::translate(Vec3{0.0f, 1.0f, 150.0f}), box, true));       // past the far plane
+    expect(inView(clip, Mat4::translate(Vec3{0.0f, 1.0f, 150.0f}), box, false));       // ... unless depth doesn't count
+    expect(inView(clip, Mat4::translate(Vec3{0.0f, 1.0f, 0.5f}), box, true));          // around the camera
+    // a box straddling the view's edge, with every corner outside some side but not all outside one
+    expect(inView(clip, Mat4::translate(Vec3{0.0f, 1.0f, 10.0f}) * Mat4::scale(Vec3{30.0f, 30.0f, 1.0f}), box, true));
+}
+
+test "the frame data is laid out as the shaders read it"
+{
+    // matrices, vectors, cascades, splits; directional, point and spot lights; the area lights' count, and them
+    expectEq(sizeof(FrameData), 4L * 64L + 8L * 16L + 4L * 64L + 16L + 4L * 32L + 64L * 32L + 8L * 64L + 16L + 64L * 64L);
+    expectEq(sizeof(DrawConstants), 128L);       // (all the push constants Vulkan promises)
+}

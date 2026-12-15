@@ -1,0 +1,302 @@
+// flame::animation - skeletons and keyframe animation (GameSystem/Animation in the C++ engine).
+//
+// A keyframe gives each joint's transform relative to its parent. A pose walks the skeleton from the root, so a
+// joint's model-space matrix is its parent's times its own (Skeleton::ApplyPoseToJoint), and the matrix a vertex is
+// skinned with is that times the inverse of the joint's bind matrix: a vertex in the bind pose stays where it is
+// when the pose is the bind pose.
+
+import std::collections;
+import std::string;
+import flame::math;
+import flame::content;
+
+struct Skeleton
+{
+    var names: List<String>;
+    var parent: List<int64>;      // -1 for a root
+    var order: List<int64>;       // parents before their children
+    var inverseBind: List<Mat4>;
+
+    // The skeleton of a rigged model. Joints the root doesn't reach count as roots of their own.
+    static def of(rig: const RiggedMeshData&) -> Skeleton
+    {
+        var out: Skeleton;
+        let n = rig.joints.len();
+        out.parent = List<int64>::filled(-1L, n);
+        for (j in Range(n))
+        {
+            out.names.append(rig.joints[j].name);
+            out.inverseBind.append(rig.joints[j].bind.inverse());
+            for (c in rig.joints[j].children) { out.parent[c as int64] = j; }
+        }
+        // breadth first from every root, the file's root first
+        var placed = List<bool>::filled(false, n);
+        var roots = [rig.root as int64];
+        for (j in Range(n)) { if (out.parent[j] < 0L && j != rig.root as int64) { roots.append(j); } }
+        for (r in roots)
+        {
+            if (placed[r]) { continue; }
+            var queue = [r];
+            placed[r] = true;
+            var head = 0L;
+            while (head < queue.len())
+            {
+                let j = queue[head];
+                head++;
+                out.order.append(j);
+                for (c in rig.joints[j].children)
+                {
+                    if (!placed[c as int64]) { placed[c as int64] = true; queue.append(c as int64); }
+                }
+            }
+        }
+        return out;
+    }
+
+    def len() -> int64 { return parent.len(); }
+
+    // The joint called `name`, or -1.
+    def find(name: const String&) -> int64
+    {
+        for (j in Range(len())) { if (names[j] == name) { return j; } }
+        return -1L;
+    }
+
+    // Each joint's place in the model's space, for a pose (relative transforms, one per joint).
+    def posed(pose: const List<Transform>&) -> List<Mat4>
+    {
+        var model = List<Mat4>::filled(Mat4::identity(), len());
+        for (j in order)
+        {
+            let local = j < pose.len() ? pose[j].matrix() : Mat4::identity();
+            model[j] = parent[j] < 0L ? local : model[parent[j]] * local;
+        }
+        return model;
+    }
+
+    // The skinning matrices for a pose (relative transforms, one per joint), into `out` (one per joint).
+    def skin(pose: const List<Transform>&, out: List<Mat4>&)
+    {
+        var model = List<Mat4>::filled(Mat4::identity(), len());
+        for (j in order)
+        {
+            let local = j < pose.len() ? pose[j].matrix() : Mat4::identity();
+            model[j] = parent[j] < 0L ? local : model[parent[j]] * local;
+            out[j] = model[j] * inverseBind[j];
+        }
+    }
+
+    // The skinning matrices of the bind pose: all the identity.
+    def rest() -> List<Mat4> { return List<Mat4>::filled(Mat4::identity(), len()); }
+}
+
+// The pose at `time` (in the animation's frames): between the two keyframes around it, positions blended linearly
+// and orientations by slerp (AnimationComponent::CalculatePoseJointTransforms). Before the first keyframe and after
+// the last, theirs.
+def sample(anim: const AnimationData&, time: float32) -> List<Transform>
+{
+    let frames = anim.frames.len();
+    if (time <= anim.frames[0].time || frames == 1L) { return anim.frames[0].pose; }
+    if (time >= anim.frames[frames - 1L].time) { return anim.frames[frames - 1L].pose; }
+    var i = 0L;
+    while (i + 1L < frames && anim.frames[i + 1L].time <= time) { i++; }
+    let a = anim.frames[i];
+    let b = anim.frames[i + 1L];
+    let t = (time - a.time) / (b.time - a.time);
+    var out: List<Transform>;
+    for (j in Range(a.pose.len())) { out.append(interpolate(a.pose[j], b.pose[j], t)); }
+    return out;
+}
+
+// Plays animations on a rigged model (AnimationComponent): the clock runs in the files' frames, at `framesPerSecond`,
+// and wraps at the animation's length.
+struct Animator
+{
+    var clips: List<AnimationData>;
+    var playing: int64 = -1L;
+    var time: float32;
+    var framesPerSecond: float32 = 24.0f;
+    var speed: float32 = 1.0f;
+
+    def add(clip: AnimationData) -> int64
+    {
+        clips.append(clip);
+        return clips.len() - 1L;
+    }
+
+    def play(name: const String&) -> bool
+    {
+        for (i in Range(clips.len()))
+        {
+            if (clips[i].name == name) { playing = i; time = 0.0f; return true; }
+        }
+        return false;
+    }
+
+    def step(seconds: float32)
+    {
+        if (playing < 0L) { return; }
+        let length = clips[playing].length;
+        time += seconds * framesPerSecond * speed;
+        if (length > 0.0f)
+        {
+            while (time > length) { time -= length; }
+        }
+    }
+
+    // The skinning matrices for where the animation is now (the bind pose when nothing plays).
+    def skin(skeleton: const Skeleton&, out: List<Mat4>&)
+    {
+        if (playing < 0L)
+        {
+            for (j in Range(out.len())) { out[j] = Mat4::identity(); }
+            return;
+        }
+        skeleton.skin(sample(clips[playing], time), out);
+    }
+}
+
+// The height, in the model's space, below which `foot` is on the ground through `clip`: a fifth of the way up from its
+// lowest to its highest. (An ankle comes down heel first, a little higher than it rests, and leaves toe last.)
+def plantedBelow(skeleton: const Skeleton&, clip: const AnimationData&, foot: int64) -> float32
+{
+    let steps = 240L;
+    var lo = 1e30f;
+    var hi = -1e30f;
+    for (i in Range(steps + 1L))
+    {
+        let y = skeleton.posed(sample(clip, i as float32 * clip.length / steps as float32))[foot].translation().y;
+        lo = minf(lo, y);
+        hi = maxf(hi, y);
+    }
+    return lo + (hi - lo) * 0.2f;
+}
+
+// How a walk or a run made in place would carry its model over the ground: the velocity, in the model's space (units
+// a second), at which its feet go back while they are on the ground (below `plantedBelow`), through `clip` played at
+// `framesPerSecond`. A planted foot moves back under the body as fast as the body would go forward; so the model,
+// moved the other way at this speed and faced that way, keeps its feet where they land. A foot speeds up and slows
+// down a little as it rolls from heel to toe, and it is on the ground for a moment as it lands and lifts off: the
+// median of its velocities stands for the whole of its time down.
+def groundVelocity(skeleton: const Skeleton&, clip: const AnimationData&, left: int64, right: int64,
+                   framesPerSecond: float32 = 24.0f) -> Vec3
+{
+    let steps = 240L;
+    let dt = clip.length / steps as float32;
+    var xs: List<float32>;
+    var zs: List<float32>;
+    for (foot in [left, right])
+    {
+        let below = plantedBelow(skeleton, clip, foot);
+        var before = skeleton.posed(sample(clip, 0.0f))[foot].translation();
+        for (i in Range(steps))
+        {
+            let after = skeleton.posed(sample(clip, (i + 1L) as float32 * dt))[foot].translation();
+            if (before.y < below && after.y < below)
+            {
+                let v = (after - before) * (framesPerSecond / dt);
+                xs.append(v.x);
+                zs.append(v.z);
+            }
+            before = after;
+        }
+    }
+    if (xs.len() == 0L) { return Vec3{}; }
+    sortBy(xs, (a, b) => a < b);
+    sortBy(zs, (a, b) => a < b);
+    return Vec3{xs[xs.len() / 2L], 0.0f, zs[zs.len() / 2L]};
+}
+
+// ---- tests (nsc test flame/animation.ns -I ., from the NightSummit folder)
+
+// How much a pose changes the lengths of a mesh's edges (the 90th percentile over its triangles), relative to its size:
+// skinning moves limbs but stretches little, while matrices read the wrong way round tear the mesh apart.
+def stretch(rig: const RiggedMeshData&, skinning: const List<Mat4>&) -> float32
+{
+    let size = length(rig.bounds.size());
+    var changes: List<float32>;
+    let place = (v: const SkinnedVertex&) => {
+        var p = Vec3{};
+        for (k in Range(4L))
+        {
+            if (v.weights[k] > 0.0f) { p = p + skinning[v.joints[k] as int64].transformPoint(v.position) * v.weights[k]; }
+        }
+        return p;
+    };
+    var t = 0L;
+    while (t + 2L < rig.indices.len())
+    {
+        let a = rig.vertices[rig.indices[t] as int64];
+        let b = rig.vertices[rig.indices[t + 1L] as int64];
+        changes.append(absf(distance(place(a), place(b)) - distance(a.position, b.position)) / size);
+        t += 3L * 7L; // every 7th triangle is plenty
+    }
+    sort(changes);
+    return changes[changes.len() * 9L / 10L];
+}
+
+def skinsCleanly(model: const String&) -> Result<float32>
+{
+    let rig = attempt loadRiggedMesh("../Showcase/Assets/Models/" + model + ".fl3d");
+    let anim = attempt loadAnimation("../Showcase/Assets/Models/" + model + ".fl3d.anim");
+    let skeleton = Skeleton::of(rig);
+    var skinning = skeleton.rest();
+    skeleton.skin(sample(anim, anim.length * 0.5f), skinning);
+    return stretch(rig, skinning);
+}
+
+test "the dude's run skins without tearing"
+{
+    let s = skinsCleanly("dude").valueOr(1.0f);
+    expect(s < 0.01f);
+}
+
+test "the idle animation skins without tearing"
+{
+    let s = skinsCleanly("idle").valueOr(1.0f);
+    expect(s < 0.01f);
+}
+
+test "a keyframe's time gives that keyframe"
+{
+    var anim = AnimationData{"Run", 10.0f};
+    anim.frames.append(KeyFrame{0.0f, [Transform::at(Vec3{0.0f, 0.0f, 0.0f})]});
+    anim.frames.append(KeyFrame{10.0f, [Transform::at(Vec3{2.0f, 0.0f, 0.0f})]});
+    expect(nearv(sample(anim, 0.0f)[0].position, Vec3{0.0f, 0.0f, 0.0f}));
+    expect(nearv(sample(anim, 5.0f)[0].position, Vec3{1.0f, 0.0f, 0.0f}));
+    expect(nearv(sample(anim, 12.0f)[0].position, Vec3{2.0f, 0.0f, 0.0f}));
+}
+
+test "the animator wraps at the clip's length"
+{
+    var animator: Animator;
+    var anim = AnimationData{"Run", 10.0f};
+    anim.frames.append(KeyFrame{0.0f, [Transform::at(Vec3{})]});
+    animator.add(anim);
+    expect(animator.play("Run"));
+    animator.framesPerSecond = 10.0f;
+    animator.step(1.5f);
+    expect(near(animator.time, 5.0f));
+    expect(!animator.play("Walk"));
+}
+
+test "a walk in place goes as fast over the ground as its planted foot goes back"
+{
+    // a body and two feet, each 0.6 back along -z through its half of a second's cycle on the ground, and lifted
+    // through the other half
+    var rig: RiggedMeshData;
+    rig.joints.append(JointData{"body", Mat4::identity(), [1u, 2u]});
+    rig.joints.append(JointData{"left", Mat4::identity(), List<uint32>()});
+    rig.joints.append(JointData{"right", Mat4::identity(), List<uint32>()});
+    let skeleton = Skeleton::of(rig);
+    expect(skeleton.find("right") == 2L && skeleton.find("tail") == -1L);
+    var walk = AnimationData{"Walk", 24.0f};
+    let l = [Vec3{0.1f, 0.0f, 0.3f}, Vec3{0.1f, 0.0f, 0.0f}, Vec3{0.1f, 0.0f, -0.3f}, Vec3{0.1f, 0.1f, 0.0f}, Vec3{0.1f, 0.0f, 0.3f}];
+    let r = [Vec3{-0.1f, 0.0f, -0.3f}, Vec3{-0.1f, 0.1f, 0.0f}, Vec3{-0.1f, 0.0f, 0.3f}, Vec3{-0.1f, 0.0f, 0.0f}, Vec3{-0.1f, 0.0f, -0.3f}];
+    for (k in Range(5L))
+    {
+        walk.frames.append(KeyFrame{6.0f * k as float32, [Transform::at(Vec3{}), Transform::at(l[k]), Transform::at(r[k])]});
+    }
+    let v = groundVelocity(skeleton, walk, 1L, 2L);
+    expect(absf(v.z + 1.2f) < 0.02f && absf(v.x) < 1e-3f);
+}
