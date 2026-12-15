@@ -1,0 +1,155 @@
+#version 460
+// Tracing global illumination's probes' rays (flame::gi), each invocation one ray of one probe: the probes from
+// draw.material.x on, draw.material.y of them (round the grid), their GI_RAYS rays turned by the rotation
+// draw.material.z picks. A ray that leaves the scene brings back the sky's light, as bright as the sky is drawn (not
+// dimmed as the ambient light is without global illumination: Environment.ambient stands in for how much of the sky
+// is hidden, which the rays find out). One that meets a surface brings back the light it sends back: its color times
+// the sun's light on it (with a soft shadow, marched toward the sun) and the probes' from the last update (another
+// bounce each update), whichever side of it the ray meets, as the renderer draws both sides of everything (some of
+// Sponza's faces are the wrong way round). Where the scene says so (giParams.w), the lamps', spot lights' and glowing
+// rectangles' light on it too. Into `rays`: a row a probe, light (rgb) and distance (a).
+#include "common.glsl"
+#include "sky.glsl"
+#include "area.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D rays;
+
+// (an environment map's a little blurred: the rays are few for its detail)
+vec3 skyRadiance(vec3 dir)
+{
+    return hasEnvironment() ? environmentReflection(dir, 0.4) : skyGradient(dir) * draw.frame.skyColor.a;
+}
+
+// What light `i` sends a surface at `p` facing `n`, unshadowed (irradiance over pi, as the sun's below), as the
+// lighting pass lights it (lighting.frag): the lamps first, then the spot lights, then the glowing rectangles. `at`:
+// where it is.
+vec3 lampOn(int i, vec3 p, vec3 n, out vec3 at)
+{
+    int points = int(draw.frame.counts.y);
+    int spots = int(draw.frame.counts.z);
+    if (i < points + spots)
+    {
+        bool spot = i >= points;
+        int k = spot ? i - points : i;
+        vec4 placed = spot ? draw.frame.spotLights[k].positionRadius : draw.frame.pointLights[k].positionRadius;
+        vec4 radiance = spot ? draw.frame.spotLights[k].radiance : draw.frame.pointLights[k].radiance;
+        at = placed.xyz;
+        vec3 to = at - p;
+        float d = max(length(to), 1e-4);
+        float facing = dot(n, to / d);
+        float denom = d / max(placed.w, 0.001) + 1.0;
+        float attenuation = radiance.a / (denom * denom) - 0.05;
+        if (facing <= 0.0 || attenuation <= 0.0) { return vec3(0.0); }
+        float cone = 1.0;
+        if (spot)
+        {
+            SpotLight light = draw.frame.spotLights[k];
+            float along = dot(light.direction.xyz, -to / d);
+            cone = clamp((along - light.aperture.x) / (1.0 - light.aperture.y), 0.0, 1.0);
+        }
+        return radiance.rgb * attenuation * cone * facing / PI;
+    }
+    AreaLight light = draw.frame.areaLights[i - points - spots];
+    at = light.centerRange.xyz;
+    vec3 center = at - p;
+    float d2 = dot(center, center);
+    float range2 = light.centerRange.w * light.centerRange.w;
+    vec3 right = light.right.xyz;
+    vec3 up = light.up.xyz;
+    bool twoSided = light.right.w > 0.5;
+    if (d2 > range2 || (!twoSided && dot(center, cross(right, up)) >= 0.0)) { return vec3(0.0); }
+    // (none on the rectangle's own panel, which a ray meets a voxel or so in front of: it would light it nearly as
+    // brightly as it glows, and the few rays that met so small a thing would bring back that light a second time)
+    float voxel = draw.frame.giVolume.w;
+    vec3 normal = normalize(cross(right, up));
+    float off = -dot(center, normal);
+    vec3 across = -center - normal * off;
+    if (abs(off) < voxel * 2.0 && abs(dot(across, normalize(right))) < length(right) + voxel * 2.0 &&
+        abs(dot(across, normalize(up))) < length(up) + voxel * 2.0)
+    {
+        return vec3(0.0);
+    }
+    vec3 t1 = normalize(cross(n, abs(n.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+    mat3 toLocal = transpose(mat3(t1, cross(n, t1), n));
+    vec3 corners[4] = vec3[4](toLocal * (center - right - up), toLocal * (center - right + up),
+                              toLocal * (center + right + up), toLocal * (center + right - up));
+    float f = quadIntegral(corners);
+    f = twoSided ? abs(f) : max(f, 0.0);
+    float fade = clamp(1.0 - (d2 / range2) * (d2 / range2), 0.0, 1.0);
+    return light.radiance.rgb * light.radiance.a * fade * fade * f;
+}
+
+// The lamps', spot lights' and rectangles' light on a surface at `p` facing `n`: one of them, picked at random by how
+// much each would light it, its shadow marched toward it, over the chance it had of being picked (so that on average
+// it is all of their light). One shadow a ray is all the rays can afford; over a probe's rays and its updates, they
+// average out.
+vec3 lampLight(vec3 p, vec3 n, uint seed)
+{
+    int count = int(draw.frame.counts.y) + int(draw.frame.counts.z) + int(draw.frame.extra.x);
+    vec3 at;
+    float total = 0.0;
+    for (int i = 0; i < count; i++) { total += luminance(lampOn(i, p, n, at)); }
+    if (total <= 0.0) { return vec3(0.0); }
+    float pick = float(giHash(seed) & 0xffffffu) / 16777216.0 * total;
+    vec3 e = vec3(0.0);
+    for (int i = 0; i < count; i++)
+    {
+        vec3 its = lampOn(i, p, n, at);
+        if (luminance(its) <= 0.0) { continue; }
+        e = its;
+        pick -= luminance(its);
+        if (pick < 0.0) { break; }
+    }
+    vec3 to = at - p;
+    float d = length(to);
+    float voxel = draw.frame.giVolume.w;
+    // (stopping short of the light, which may be in a lamp's shade or on a panel's face)
+    float seen = giVisible(p + n * voxel * 1.5, to / max(d, 1e-4), d - voxel * 3.0);
+    return e * (total / luminance(e)) * seen;
+}
+
+void main()
+{
+    int r = int(gl_GlobalInvocationID.x);
+    int slot = int(gl_WorkGroupID.y);
+    ivec3 counts = ivec3(draw.frame.giCounts.xyz);
+    int i = (int(draw.material.x) + slot) % (counts.x * counts.y * counts.z);
+    ivec3 c = giProbeCoord(i);
+    vec4 data = texelFetch(giProbeData, c, 0);
+    if (data.w < 0.5)
+    {
+        imageStore(rays, ivec2(r, slot), vec4(0.0));
+        return;
+    }
+    vec3 origin = draw.frame.giProbes.xyz + vec3(c) * draw.frame.giProbes.w + data.xyz;
+    vec3 dir = giRayDirection(r, giRotation(uint(draw.material.z)));
+    float t = giTrace(origin, dir, 1e9);
+    if (t < 0.0)
+    {
+        imageStore(rays, ivec2(r, slot), vec4(skyRadiance(dir), 60000.0));
+        return;
+    }
+    vec3 p = origin + dir * t;
+    vec3 n = giHitNormal(p, dir);
+    if (dot(n, dir) > 0.0) { n = -n; }
+    vec3 albedo = textureLod(giField, giVolumeUvw(p), 0.0).rgb;
+    float voxel = draw.frame.giVolume.w;
+    vec3 light = vec3(0.0);
+    if (draw.frame.counts.x > 0.5)
+    {
+        DirectionalLight sun = draw.frame.dirLights[0];
+        vec3 toSun = -normalize(sun.direction.xyz);
+        float facing = dot(n, toSun);
+        if (facing > 0.0 && sun.radiance.a > 0.0)
+        {
+            light += sun.radiance.rgb * sun.radiance.a * facing * giVisible(p + n * voxel * 1.5, toSun, 1e9) / PI;
+        }
+    }
+    if (draw.frame.giParams.w > 0.5)
+    {
+        light += lampLight(p, n, giHash(uint(r) + uint(i) * uint(GI_RAYS)) ^ uint(draw.material.z));
+    }
+    light += giIrradianceAt(p, n, giBias(n, dir)).rgb;
+    imageStore(rays, ivec2(r, slot), vec4(albedo * light, t));
+}

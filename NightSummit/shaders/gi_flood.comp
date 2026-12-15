@@ -1,0 +1,84 @@
+#version 460
+// The distance field for global illumination (flame::gi), grown from the voxelized surfaces by jump flooding (Rong
+// and Tan, 2006): each voxel holds the place of the nearest surface voxel ("seed") it knows of, and each pass looks
+// at the 26 voxels `step` away for nearer ones, the step halving from half the volume down to 1 (and 1 once more).
+// Built three ways: -DSEED marks the surface voxels as their own seeds; -DFIELD, last, writes each voxel's distance
+// to the surfaces and its nearest surface's color and normal; and neither, a flooding pass.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(push_constant) uniform Flood
+{
+    vec4 dims;          // voxels along x, y and z; a voxel's width
+    vec4 step;          // how far this pass looks; 0 to read seedsA and write seedsB, 1 the other way
+} push;
+
+layout(set = 0, binding = 0, r32ui) uniform uimage3D surface;       // (gi_voxelize.comp's: distance and color)
+layout(set = 0, binding = 1, rgba8) uniform image3D rawNormals;
+layout(set = 0, binding = 2, r32ui) uniform uimage3D seedsA;
+layout(set = 0, binding = 3, r32ui) uniform uimage3D seedsB;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D field;
+layout(set = 0, binding = 5, rgba8) uniform writeonly image3D normals;
+
+const uint NONE = 0xffffffffu;
+
+uint pack(ivec3 c) { return uint(c.x) | (uint(c.y) << 10) | (uint(c.z) << 20); }
+ivec3 unpack(uint s) { return ivec3(int(s & 1023u), int((s >> 10) & 1023u), int((s >> 20) & 1023u)); }
+
+uint seedAt(ivec3 c, bool fromA) { return fromA ? imageLoad(seedsA, c).r : imageLoad(seedsB, c).r; }
+
+void main()
+{
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    ivec3 dims = ivec3(push.dims.xyz);
+    if (any(greaterThanEqual(c, dims))) { return; }
+#if defined(SEED)
+    imageStore(seedsA, c, uvec4(imageLoad(surface, c).r == NONE ? NONE : pack(c)));
+#elif defined(FIELD)
+    float voxel = push.dims.w;
+    uint s = seedAt(c, push.step.y < 0.5);
+    if (s == NONE)
+    {
+        // (no surface anywhere: far from everything)
+        imageStore(field, c, vec4(0.0, 0.0, 0.0, 60000.0));
+        imageStore(normals, c, vec4(0.5, 1.0, 0.5, 1.0));
+        return;
+    }
+    ivec3 seed = unpack(s);
+    uint value = imageLoad(surface, seed).r;
+    uint packed = value & 0xffffu;
+    vec3 color = vec3(float(packed >> 11) / 31.0, float((packed >> 5) & 63u) / 63.0, float(packed & 31u) / 31.0);
+    // a surface voxel knows how far it is; any other is more than half a voxel's diagonal from every surface, and
+    // at least as far from them as from its nearest seed less that much (the surface nearest it passes within that
+    // of some seed, no nearer it than this one)
+    float band = 0.87 * voxel;
+    float d = seed == c ? float(value >> 16) / 65535.0 * band
+                        : max(length(vec3(c - seed)) * voxel - band, band);
+    imageStore(field, c, vec4(color * color, d));
+    imageStore(normals, c, imageLoad(rawNormals, seed));
+#else
+    bool fromA = push.step.y < 0.5;
+    int step = int(push.step.x);
+    uint best = seedAt(c, fromA);
+    float nearest = 1e30;
+    if (best != NONE) { vec3 d = vec3(c - unpack(best)); nearest = dot(d, d); }
+    for (int z = -1; z <= 1; z++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                if (x == 0 && y == 0 && z == 0) { continue; }
+                ivec3 n = c + ivec3(x, y, z) * step;
+                if (any(lessThan(n, ivec3(0))) || any(greaterThanEqual(n, dims))) { continue; }
+                uint s = seedAt(n, fromA);
+                if (s == NONE) { continue; }
+                vec3 d = vec3(c - unpack(s));
+                float dd = dot(d, d);
+                if (dd < nearest) { nearest = dd; best = s; }
+            }
+        }
+    }
+    if (fromA) { imageStore(seedsB, c, uvec4(best)); } else { imageStore(seedsA, c, uvec4(best)); }
+#endif
+}

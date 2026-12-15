@@ -4,7 +4,9 @@
 // map along the view ray first (parallax occlusion mapping), a flow above 0 (water) sets the normal map drifting, and
 // a surface wet below some height (a beach) is darker and glossier there. A layered material (ground) mixes its maps
 // with two other materials' (sets 1 and 2) by weights in the mesh's uvs. Built again with -DCUTOUT, for materials
-// whose albedo's alpha says where they are (leaves on cards): none of them where that is below half.
+// whose albedo's alpha says where they are (leaves on cards): none of them where that is below half; and for models
+// that dissolve (Dissolve.frag), whose noise is in set 1's detail map: none of them where it is below the dissolve's
+// threshold, and the band just above that glowing.
 #include "common.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D albedoMap;
@@ -27,7 +29,7 @@ layout(location = 5) in vec2 vWeights;
 
 layout(location = 0) out vec4 outNormal;     // view space
 layout(location = 1) out vec4 outAlbedo;
-layout(location = 2) out vec4 outDetail;     // roughness, metallic, ao
+layout(location = 2) out vec4 outDetail;     // roughness, metallic, ao; 0 if not to be reflected on screen (a)
 layout(location = 3) out vec4 outEmissive;
 
 vec2 parallax(vec2 uv, vec3 viewTangent, float scale)
@@ -131,8 +133,9 @@ void main()
     }
 #ifdef CUTOUT
     // (the mipmaps average the alpha, which would thin the leaves far off: the coarser the mip, the more it counts)
-    float coverage = albedo.a * (1.0 + 0.25 * textureQueryLod(albedoMap, uv).x);
+    float coverage = draw.layers.w > 0.5 ? albedo.a * (1.0 + 0.25 * textureQueryLod(albedoMap, uv).x) : 1.0;
     albedo.a = 1.0;
+    float above = dissolveAbove(detailMap1, vUv);
 #endif
     if (draw.material.w > 0.0)
     {
@@ -170,10 +173,31 @@ void main()
         normal = normalize(mix(normal, gl_FrontFacing ? n : -n, wet * 0.6));
     }
 #ifdef CUTOUT
-    if (coverage < 0.5) { discard; }
+    if (coverage < 0.5 || above <= 0.0) { discard; }
+    // the band above the cut glowing, brightest at the cut and fading away from it, and burnt there (black, rough,
+    // no longer metal: the glow alone shows, as on Flame's dark helmet, rather than mixed with the surface); and all
+    // of it marked as pieces, which rays on screen pass behind (reflections.frag)
+    vec3 glow = vec3(0.0);
+    float solid = 1.0;
+    if (draw.surface.w > 0.5)
+    {
+        Dissolve d = draw.frame.dissolves[int(draw.surface.w + 0.5) - 1];
+        float rim = 1.0 - clamp(above / d.cut.y, 0.0, 1.0);
+        float burnt = smoothstep(0.0, 0.2, rim);
+        albedo.rgb *= 1.0 - burnt;
+        detail.g = mix(detail.g, 1.0, burnt);
+        detail.b *= 1.0 - burnt;
+        glow = d.glow.rgb * d.glow.w * rim * rim;
+        solid = 0.0;
+    }
 #endif
     outNormal = vec4(normal, 1.0);
     outAlbedo = vec4(albedo.rgb * mix(0.3, 1.0, detail.a), albedo.a);
+#ifdef CUTOUT
+    outDetail = vec4(detail.g, detail.b, detail.a, solid);
+    outEmissive = vec4(texture(emissiveMap, uv).rgb * draw.material.x + glow, 1.0);
+#else
     outDetail = vec4(detail.g, detail.b, detail.a, 1.0);
     outEmissive = vec4(texture(emissiveMap, uv).rgb * draw.material.x, 1.0);
+#endif
 }

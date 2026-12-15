@@ -411,7 +411,7 @@ def readTable(path: const String&) -> Result<Table>
     return out;
 }
 
-// ---- the integral over a polygon (the lighting pass's, in lighting.frag)
+// ---- the integral over a polygon (the lighting pass's and global illumination's, in area.glsl)
 
 // An edge's part in Lambert's formula for the clamped cosine's integral over a polygon (of unit vectors a to b).
 def edge(a: D3, b: D3) -> float64

@@ -1,7 +1,8 @@
-// scenes::castle - the Castle level in the early afternoon, every material in it made for it: dressed stone walls,
-// a cobbled courtyard, grass round about. In the courtyard, a grid of spheres from mirror to matte in metal and in
-// plastic, blocks of each pattern in relief, the helmet on marble, two cars (one turning under spot lights), the
-// animated characters, and flickering torches.
+// scenes::castle - the Castle level in the early afternoon, under a partly cloudy sky (Poly Haven's, as an environment
+// map, as Flame's showcase had its pure sky), every material in it made for it: dressed stone walls, a cobbled
+// courtyard, grass round about. In the courtyard, a grid of spheres from mirror to matte in metal and in
+// plastic, blocks of each pattern in relief, the helmet on marble (dissolving away in sparks and coming back, as in
+// Flame's showcase), two cars (one turning under spot lights), the animated characters, and flickering torches.
 
 import std::io;
 import std::string;
@@ -24,7 +25,8 @@ def castleViews() -> List<View>
             View{Vec3{36.0f, 6.0f, -64.0f}, radians(28.0f), radians(-10.0f), 0.9f}, // the cars
             View{Vec3{9.0f, 4.5f, -61.0f}, radians(-4.0f), radians(-9.0f), 0.9f},   // the blocks
             View{Vec3{45.0f, 3.8f, -59.0f}, radians(42.0f), radians(-4.0f), 0.9f},  // the characters
-            View{Vec3{-120.0f, 50.0f, -150.0f}, radians(40.0f), radians(-14.0f)}];  // the castle from outside
+            View{Vec3{-120.0f, 50.0f, -150.0f}, radians(40.0f), radians(-14.0f)},   // the castle from outside
+            View{Vec3{23.3f, 6.75f, -44.9f}, radians(14.0f), radians(-6.0f)}];     // the helmet
 }
 
 // What the castle is built of, by brush: walls of sandstone, towers of darker granite, the keep of pale limestone,
@@ -125,9 +127,10 @@ def addShow(scene: Scene&, r: Renderer&, lib: Library&) -> Result<void>
     attempt addSpheres(scene, r, lib, marble, Vec3{-17.0f, FLOOR, -47.0f});
     attempt addBlocks(scene, r, lib, Vec3{-1.0f, FLOOR, -50.0f});
 
-    // the helmet on a marble pedestal under a spot light
+    // the helmet on a marble pedestal under a spot light, dissolving
     attempt addProp(scene, r, lib, "cube", marble, boxAt(Vec3{24.0f, FLOOR + 1.3f, -42.0f}, Vec3{1.8f, 2.6f, 1.8f}));
-    attempt addProp(scene, r, lib, "helmet", attempt lib.named(r, "gold"), scaled(Vec3{24.0f, FLOOR + 3.7f, -42.0f}, PI, 0.8f), 0.5f);
+    attempt addProp(scene, r, lib, "helmet", attempt helmetGold(r, lib), scaled(Vec3{24.0f, FLOOR + 3.7f, -42.0f}, PI, 0.8f), 0.5f,
+                    true, attempt addDissolve(scene, r));
     scene.world.spawn(Spot{Name{"helmet spot"}, aim(Vec3{26.0f, FLOOR + 10.0f, -48.0f}, Vec3{24.0f, FLOOR + 3.7f, -42.0f}),
                            SpotLight{Vec3{1.0f, 0.9f, 0.75f}, 60.0f, 4.0f, 0.93f, 0.9f}});
 
@@ -193,7 +196,10 @@ def buildCastle(r: Renderer&, view: View, hour: float32) -> Result<Scene>
     attempt addShow(scene, r, lib);
     scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
     scene.setDaylight(Daylight{hour, radians(72.0f)});
+    // turned so that its sun is where the castle's is at 13:30, over the courtyard, if lower
+    attempt useEnvironment(scene, r, "kloofendal_48d_partly_cloudy_puresky", radians(-161.0f));
     player(scene, view, 900.0f, 15.0f);
+    scene.environment.glow = 1.0f;
     scene.environment.fogStart = 150.0f;
     scene.environment.fogEnd = 900.0f;
     scene.environment.fogThickness = 0.25f;

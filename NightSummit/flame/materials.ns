@@ -104,6 +104,85 @@ def fbm(u: float32, v: float32, period: int64, seed: int64) -> float32
     return sum;
 }
 
+// ---- Perlin noise (Perlin's improved noise, 2002, in two dimensions), for a dissolve's map (flame::scene's Dissolve)
+
+def fade(t: float32) -> float32 { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }
+
+// Gradient noise that tiles every `period` cells: each lattice point has a gradient pointing a way of its own, and
+// between them their slopes are blended. It is 0 on the lattice, and within about ±0.7.
+def perlin(u: float32, v: float32, period: int64, seed: int64) -> float32
+{
+    let x = u * period as float32;
+    let y = v * period as float32;
+    let xi = floorf(x) as int64;
+    let yi = floorf(y) as int64;
+    let fx = x - xi as float32;
+    let fy = y - yi as float32;
+    let slope = (i: int64, j: int64) => {
+        let a = hash2(((xi + i) % period + period) % period, ((yi + j) % period + period) % period, seed) * 2.0f * PI;
+        return cosf(a) * (fx - i as float32) + sinf(a) * (fy - j as float32);
+    };
+    let sx = fade(fx);
+    return lerpf(lerpf(slope(0L, 0L), slope(1L, 0L), sx), lerpf(slope(0L, 1L), slope(1L, 1L), sx), fade(fy));
+}
+
+// A map of Perlin noise, `size` texels square and tiling: `octaves` of it from `period` cells across, each twice as
+// fine and half as strong as the last, stretched to reach from 0 to 1. Most of it is near a half, and less the
+// further off, as with Flame's mask: a threshold rising steadily cuts away a few specks first, then most of it in a
+// rush (where the noise is flattest, so the band above the cut is widest), then the last few pieces.
+def perlinMap(size: int64, period: int64, octaves: int64, seed: int64) -> List<float32>
+{
+    var values = List<float32>::withCapacity(size * size);
+    for (y in Range(size))
+    {
+        for (x in Range(size))
+        {
+            let u = (x as float32 + 0.5f) / size as float32;
+            let v = (y as float32 + 0.5f) / size as float32;
+            var sum = 0.0f;
+            var amplitude = 1.0f;
+            var p = period;
+            for (o in Range(octaves))
+            {
+                sum += perlin(u, v, p, seed + o) * amplitude;
+                amplitude *= 0.5f;
+                p *= 2L;
+            }
+            values.append(sum);
+        }
+    }
+    var lo = 1e30f;
+    var hi = -1e30f;
+    for (n in values)
+    {
+        lo = minf(lo, n);
+        hi = maxf(hi, n);
+    }
+    let span = maxf(hi - lo, 1e-6f);
+    for (i in Range(values.len())) { values[i] = (values[i] - lo) / span; }
+    return values;
+}
+
+// A dissolve's noise as a material (Dissolve.noise): a Perlin map in its detail map's red channel, where the renderer
+// reads it, and plain other maps.
+def dissolveNoise(size: int64 = 512L, period: int64 = 6L, octaves: int64 = 3L, seed: int64 = 7L) -> MaterialImage
+{
+    var out: MaterialImage;
+    let noise = perlinMap(size, period, octaves, seed);
+    out.detail = Map{size, size, List<uint8>::withCapacity(size * size * 4L)};
+    for (n in noise)
+    {
+        out.detail.texels.append(byte(n));
+        out.detail.texels.append(byte(n));
+        out.detail.texels.append(byte(n));
+        out.detail.texels.append(byte(1.0f));
+    }
+    out.albedo = Map{1L, 1L, [byte(1.0f), byte(1.0f), byte(1.0f), byte(1.0f)]};
+    out.normal = Map{1L, 1L, [byte(0.5f), byte(0.5f), byte(1.0f), byte(1.0f)]};
+    out.emissive = Map{1L, 1L, [byte(0.0f), byte(0.0f), byte(0.0f), byte(1.0f)]};
+    return out;
+}
+
 def srgb(r: int32, g: int32, b: int32) -> Vec3 { return Vec3{r as float32 / 255.0f, g as float32 / 255.0f, b as float32 / 255.0f}; }
 
 // ---- surfaces
@@ -536,6 +615,45 @@ def makeSurface(s: const Surface&, size: int64 = 256L) -> MaterialImage
 
 // The stand-in for a level's material (see surfaceOf).
 def makeMaterial(name: const String&, size: int64 = 256L) -> MaterialImage { return makeSurface(surfaceOf(name), size); }
+
+test "Perlin noise is 0 on its lattice, tiles, and its map reaches from 0 to 1, most of it near a half"
+{
+    expect(absf(perlin(0.25f, 0.5f, 4L, 3L)) < 1e-6f);
+    expect(absf(perlin(0.3f, 0.7f, 4L, 3L) - perlin(1.3f, -0.3f, 4L, 3L)) < 1e-5f);
+    var lo = 1.0f;
+    var hi = -1.0f;
+    for (i in Range(1000L))
+    {
+        let n = perlin(i as float32 * 0.0137f, i as float32 * 0.0291f, 8L, 1L);
+        lo = minf(lo, n);
+        hi = maxf(hi, n);
+    }
+    expect(lo > -0.8f && hi < 0.8f && hi - lo > 0.6f);
+    let size = 64L;
+    let map = perlinMap(size, 4L, 4L, 5L);
+    // from 0 to 1, most of it in the middle half
+    var least = 1.0f;
+    var most = 0.0f;
+    var middle = 0L;
+    for (n in map)
+    {
+        least = minf(least, n);
+        most = maxf(most, n);
+        if (n > 0.25f && n < 0.75f) { middle++; }
+    }
+    expect(least == 0.0f && most == 1.0f && middle > size * size * 3L / 4L);
+    // across the map's seam, neighbors differ no more than neighbors elsewhere do, at most
+    var seam = 0.0f;
+    var inside = 0.0f;
+    for (y in Range(size))
+    {
+        seam = maxf(seam, absf(map[y * size] - map[y * size + size - 1L]));
+        inside = maxf(inside, absf(map[y * size + 1L] - map[y * size]));
+    }
+    expect(seam < inside * 1.5f + 0.02f);
+    let m = dissolveNoise(32L, 2L, 3L, 1L);
+    expect(m.detail.texels.len() == 32L * 32L * 4L && m.albedo.texels.len() == 4L);
+}
 
 test "a material's maps are all size by size texels"
 {

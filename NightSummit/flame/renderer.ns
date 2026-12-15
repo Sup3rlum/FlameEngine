@@ -3,13 +3,17 @@
 // A frame, as DeferredRenderer::Render ran it:
 //   1. StageLightData: the camera, the lights and the sun's shadow cascades into this frame's FrameData buffer, and
 //      every rigged model's joint matrices into its joints buffer (the shaders read both through buffer addresses);
-//   2. the sun's cascaded shadow map: each cascade's depth and depth squared (variance shadow maps);
+//   2. the sun's cascaded shadow map: each cascade's depth and depth squared (variance shadow maps); and, where the
+//      scene has global illumination (flame::gi), its probes' rays traced through its distance field and blended in;
 //   3. RenderGBuffer: static and skinned geometry into the G-buffer (view-space normals, albedo, roughness /
 //      metallic / occlusion, emission) and depth;
 //   4. ambient occlusion from depth and normals, blurred (HBAO+ in Flame);
-//   5. RenderLighting: a screen-wide pass lighting the G-buffer into an HDR image, with the sky behind;
-//   6. RenderPostProcess: exposure and the ACES curve into an sRGB image, then FXAA (SMAA in Flame) into the
-//      target, a window's swapchain image or an image to save.
+//   5. RenderLighting: a screen-wide pass lighting the G-buffer into an HDR image, with the sky behind (the
+//      ambient light and the sky from the scene's environment map, or from a gradient where it has none; the diffuse
+//      ambient light from the probes, where there are any);
+//   6. RenderPostProcess: exposure (where the scene's camera adapts, toward what metering the lit image asks:
+//      meter.comp) and the ACES curve into an sRGB image, then FXAA (SMAA in Flame) into the target, a window's
+//      swapchain image or an image to save.
 
 import std::io;
 import std::string;
@@ -24,6 +28,8 @@ import flame::scene;
 import flame::materials;
 import flame::rhi;
 import flame::ltc;
+import flame::environment;
+import flame::gi;
 
 const CASCADES = 4L;
 const SHADOW_SIZE = 2048u;
@@ -35,7 +41,11 @@ const MAX_DIR_LIGHTS = 4L;
 const MAX_POINT_LIGHTS = 64L;
 const MAX_SPOT_LIGHTS = 8L;
 const MAX_AREA_LIGHTS = 64L;
+const MAX_DISSOLVES = 8L;
 const BLOOM_LEVELS = 6L;        // bloom's images: half the screen's size, then each half the last
+const REFLECTION_LEVELS = 6L;   // an environment map's reflections: for roughness 0 to 1, a fifth apart
+const LIGHT_SIZE = 32u;         // an environment map's light: 32 by 16 texels
+const SKY_BRIGHTEST = 32.0f;    // the brightest an environment map's sky may be (its sun dimmed: env_decode.frag)
 
 // ---- what the shaders read (common.glsl's FrameData, member for member)
 
@@ -43,6 +53,7 @@ struct GpuDirLight { var direction: Vec4; var radiance: Vec4; }
 struct GpuPointLight { var positionRadius: Vec4; var radiance: Vec4; }
 struct GpuSpotLight { var positionRadius: Vec4; var direction: Vec4; var radiance: Vec4; var aperture: Vec4; }
 struct GpuAreaLight { var centerRange: Vec4; var right: Vec4; var up: Vec4; var radiance: Vec4; }
+struct GpuDissolve { var cut: Vec4; var glow: Vec4; }     // threshold, edge, noise scale; glow's color, brightness
 
 struct FrameData
 {
@@ -63,8 +74,19 @@ struct FrameData
     var dirLights: GpuDirLight[4];
     var pointLights: GpuPointLight[64];
     var spotLights: GpuSpotLight[8];
-    var extra: Vec4;            // area lights, bloom's strength; then unused
+    var extra: Vec4;            // area lights, bloom's strength, glow's strength; then unused
     var areaLights: GpuAreaLight[64];
+    var dissolves: GpuDissolve[8];
+    var environment: Vec4;      // the environment map's brightness (0: none), how far it's turned right round y
+    var giProbes: Vec4;         // global illumination (flame::gi): where the first probe is, how far apart they are
+    var giCounts: Vec4;         // how many probes along x, y and z; 1 if it's on
+    var giVolume: Vec4;         // the voxels' corner, a voxel's width
+    var giVolumeSize: Vec4;     // how many voxels along x, y and z; probes in a row of the atlases
+    var giParams: Vec4;         // gi::giBiases: normal and view bias, the farthest a probe's distances count; 1 if
+                                // the lamps' light bounces (Environment.bounceLamps)
+    var exposure: Vec4;         // automatic exposure (Environment.autoExposure, meter.comp): how bright the middle of
+                                // the view is made (0: off), seconds since the last frame (0: at once), the lowest and
+                                // highest exposure
 }
 
 // Every draw's push constants (common.glsl's Draw).
@@ -74,8 +96,10 @@ struct DrawConstants
     var frame: uint64;
     var joints: uint64;
     var material: Vec4;         // emission, parallax scale, uv scale, and the cascade (shadow passes) or flow (G-buffer)
-    var surface: Vec4;          // wet below this world height (x), over a band this deep (y; 0: never); variation (z)
-    var layers: Vec4;           // a layered material's: its second and third layers' uv scales, and 1 (z; else 0)
+    var surface: Vec4;          // wet below this world height (x), over a band this deep (y; 0: never); variation (z);
+                                // which of the frame's dissolves cuts it away, plus one (w; 0: none)
+    var layers: Vec4;           // a layered material's: its second and third layers' uv scales, and 1 (z; else 0);
+                                // 1 if its albedo's alpha cuts it out (w: the cut out pipelines)
 }
 
 // ---- resources
@@ -130,6 +154,8 @@ struct Targets
     var ldr: Texture;
     var bloomDown: List<Texture>;   // the way down, from half size
     var bloomUp: List<Texture>;     // and back up (one fewer: the smallest is its way down's)
+    var glowAcross: Texture;        // emission's glow, at half size: blurred across,
+    var glowDown: Texture;          // then down too
 }
 
 def makeTargets(device: const vulkan::Device&, width: uint32, height: uint32) -> Result<Targets>
@@ -147,8 +173,13 @@ def makeTargets(device: const vulkan::Device&, width: uint32, height: uint32) ->
                    attempt texture(device, width, height, vk::Format::R16G16B16A16Sfloat, color),
                    attempt texture(device, width, height, vk::Format::R16G16B16A16Sfloat, color),
                    attempt texture(device, width, height, vk::Format::R8G8B8A8Srgb, color),
-                   attempt bloomLevels(device, width, height, BLOOM_LEVELS), attempt bloomLevels(device, width, height, BLOOM_LEVELS - 1L)};
+                   attempt bloomLevels(device, width, height, BLOOM_LEVELS), attempt bloomLevels(device, width, height, BLOOM_LEVELS - 1L),
+                   attempt texture(device, halfOf(width), halfOf(height), vk::Format::R16G16B16A16Sfloat, color),
+                   attempt texture(device, halfOf(width), halfOf(height), vk::Format::R16G16B16A16Sfloat, color)};
 }
+
+// Half a size, but never none.
+def halfOf(n: uint32) -> uint32 { return n > 1u ? n / 2u : 1u; }
 
 def bloomLevels(device: const vulkan::Device&, width: uint32, height: uint32, n: int64) -> Result<List<Texture>>
 {
@@ -157,8 +188,8 @@ def bloomLevels(device: const vulkan::Device&, width: uint32, height: uint32, n:
     var h = height;
     for (i in Range(n))
     {
-        w = w > 1u ? w / 2u : 1u;
-        h = h > 1u ? h / 2u : 1u;
+        w = halfOf(w);
+        h = halfOf(h);
         out.append(attempt texture(device, w, h, vk::Format::R16G16B16A16Sfloat,
                                    vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::Sampled));
     }
@@ -182,6 +213,19 @@ struct Passes
     var shadowCutout: Pipeline;      // half, which takes early depth testing away from the rest, if they shared one
     var bloomDown: Pipeline;
     var bloomUp: Pipeline;
+    var glow: Pipeline;
+    var environmentDecode: Pipeline;        // making an environment map (setEnvironment): its sky,
+    var environmentReflections: Pipeline;   // its reflections,
+    var environmentLight: Pipeline;         // and its light
+    var giVoxelize: Pipeline;               // building global illumination (buildGlobalIllumination): the voxels,
+    var giSeed: Pipeline;                   // the flood's seeds, its passes and the distance field it leaves,
+    var giFlood: Pipeline;
+    var giField: Pipeline;
+    var giPlace: Pipeline;                  // and where the probes go;
+    var giTrace: Pipeline;                  // updating it: tracing rays, and blending them into the atlases
+    var giIrradiance: Pipeline;
+    var giDepth: Pipeline;
+    var meter: Pipeline;                    // automatic exposure: metering the lit image, and adapting
 }
 
 struct Samplers
@@ -190,6 +234,29 @@ struct Samplers
     var nearest: Sampler;
     var material: Sampler;
     var shadow: Sampler;
+    var panorama: Sampler;
+}
+
+// Global illumination's images (flame::gi), or texels of nothing standing in for them.
+struct GiResources
+{
+    var grid: GiGrid;
+    var field: Texture;         // the surfaces' colors and the distance to them (a volume)
+    var normals: Texture;       // the surfaces' normals (a volume)
+    var probes: Texture;        // each probe's offset from the grid, and whether it is on (a volume, one texel a probe)
+    var irradiance: Texture;    // the atlases: GI_IRRADIANCE_TILE texels square a probe,
+    var depths: Texture;        // and GI_DEPTH_TILE
+    var rays: Texture;          // an update's rays: GI_RAYS a row, a row a probe
+    var next: int64;            // the first probe the next update traces
+    var updates: int64;         // updates run
+}
+
+// A mesh to voxelize (buildGlobalIllumination): its material's set, and its constants.
+struct VoxelizeJob
+{
+    var set: vk::DescriptorSet;
+    var constants: VoxelizeConstants;
+    var groups: uint32;
 }
 
 // Statistics of the last frame drawn.
@@ -216,6 +283,7 @@ struct Renderer
     var reflectionsSet: Descriptors;
     var tonemapSet: Descriptors;
     var bloomSet: Descriptors;      // each level down's source, then each level up's two
+    var glowSet: Descriptors;       // the emission, then the glow blurred across
     var fxaaSet: Descriptors;
     var targets: Targets;
     var shadowMoments: Texture;
@@ -241,10 +309,25 @@ struct Renderer
     var cutouts: int64;                     // how many of the materials are cut out (Material.cutout)
     var cameraAt: Vec3;                     // where the camera is, this frame
     var pixelSpread: float32;               // how wide a pixel is, a meter off
-    var bloomOn: bool = true;               // (where the scene has any: Environment.bloom)
+    var bloomOn: bool = true;               // bloom and emission's glow (where the scene has any: Environment.bloom, glow)
     var rectanglesOn: bool = true;          // whether rectangle lights (AreaLight) light anything
     var ltcInverses: Texture;               // the area lights' table (flame::ltc)
     var ltcAmplitudes: Texture;
+    var environmentSet: Descriptors;        // the environment map: its sky, reflections and light (sky.glsl's set 1)
+    var environmentSources: Descriptors;    // what making one reads: the panorama's texels, then its sky
+    var environmentSky: Texture;            // the environment map (setEnvironment), or a texel of black
+    var environmentReflections: Texture;
+    var environmentLight: Texture;
+    var environmentOn: bool;                // whether there is one
+    var giSet: Descriptors;                 // global illumination: what the lighting reads (gi.glsl's set 2),
+    var giStore: Descriptors;               // what updating it writes (rays, atlases, probes),
+    var giBuild: Descriptors;               // and what building it does (gi_flood.comp's volumes)
+    var gi: GiResources;
+    var giBuilt: bool;                      // whether the scene has it (buildGlobalIllumination)
+    var giOn: bool = true;                  // whether it lights anything (or the sky alone does, as without it)
+    var meterSet: Descriptors;              // automatic exposure: the lit image, and the exposure (meter.comp)
+    var exposure: Texture;                  // the exposure it has adapted to, a texel in General layout (0: none yet)
+    var exposureTime: float32 = -1.0f;      // the scene's time at the last frame, to adapt over (-1: none)
 
     // ---- assets
 
@@ -375,6 +458,9 @@ struct Renderer
         lightingSet.write(0L, 6u, shadowMoments.view, samplers.shadow);
         lightingSet.write(0L, 7u, ltcInverses.view, samplers.linear);
         lightingSet.write(0L, 8u, ltcAmplitudes.view, samplers.linear);
+        lightingSet.write(0L, 9u, targets.glowDown.view, samplers.linear);
+        glowSet.write(0L, 0u, targets.emissive.view, samplers.linear);
+        glowSet.write(1L, 0u, targets.glowAcross.view, samplers.linear);
         reflectionsSet.write(0L, 0u, targets.hdr.view, samplers.linear);
         reflectionsSet.write(0L, 1u, targets.depth.view, samplers.nearest);
         reflectionsSet.write(0L, 2u, targets.normal.view, samplers.nearest);
@@ -383,6 +469,9 @@ struct Renderer
         reflectionsSet.write(0L, 5u, targets.occlusion.view, samplers.linear);
         tonemapSet.write(0L, 0u, targets.reflected.view, samplers.nearest);
         tonemapSet.write(0L, 1u, targets.bloomUp[0].view, samplers.linear);
+        tonemapSet.write(0L, 2u, exposure.view, samplers.nearest, vk::ImageLayout::General);
+        meterSet.write(0L, 0u, targets.reflected.view, samplers.linear);
+        meterSet.writeStorage(0L, 1u, exposure.view);
         for (i in Range(BLOOM_LEVELS))
         {
             bloomSet.write(i, 0u, i == 0L ? targets.reflected.view : targets.bloomDown[i - 1L].view, samplers.linear);
@@ -411,6 +500,7 @@ struct Renderer
         let frameAddress = frameBuffers[slot].address();
         let jointAddress = jointBuffers[slot].address();
         let jointOffsets = stageJoints(scene, slot);
+        if (giBuilt && giOn) { updateGlobalIllumination(cmd, frameAddress); }
 
         if (shadowsOn) { renderShadows(cmd, scene, frameAddress, jointAddress, jointOffsets); }
         else
@@ -424,6 +514,7 @@ struct Renderer
             transition(cmd, shadowMoments, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
         }
         renderGBuffer(cmd, scene, frameAddress, jointAddress, jointOffsets);
+        renderGlow(cmd, scene.environment.glow > 0.0f && bloomOn, frameAddress);
 
         // ambient occlusion, blurred
         transition(cmd, targets.occlusionRaw, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
@@ -440,17 +531,30 @@ struct Renderer
 
         // lighting into HDR, reflections, then the curve, then antialiasing into the output
         transition(cmd, targets.hdr, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
-        fullscreen(cmd, passes.lighting, lightingSet.sets[0], targets.hdr.view, frameAddress);
+        fullscreen(cmd, passes.lighting, lightingSet.sets[0], targets.hdr.view, frameAddress, Vec4{}, true);
         transition(cmd, targets.hdr, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
         transition(cmd, targets.reflected, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
         fullscreen(cmd, passes.reflections, reflectionsSet.sets[0], targets.reflected.view, frameAddress,
-                   Vec4{reflectionsOn ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f});
+                   Vec4{reflectionsOn ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f}, true);
         transition(cmd, targets.reflected, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
         renderBloom(cmd, scene.environment.bloom > 0.0f && bloomOn, frameAddress);
+        if (scene.environment.autoExposure > 0.0f) { meter(cmd, frameAddress); }
         transition(cmd, targets.ldr, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
         fullscreen(cmd, passes.tonemap, tonemapSet.sets[0], targets.ldr.view, frameAddress);
         transition(cmd, targets.ldr, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
         fullscreen(cmd, passes.fxaa, fxaaSet.sets[0], output, frameAddress);
+    }
+
+    // Automatic exposure: the lit image metered, and the exposure adapted toward what it asks (meter.comp), for the
+    // tone mapping to read.
+    def meter(cmd: vulkan::CommandBuffer&, frame: uint64)
+    {
+        computeBarrier(cmd);    // (after the last frame's tone mapping read the exposure)
+        bind(cmd, passes.meter);
+        bindSet(cmd, passes.meter, meterSet.sets[0]);
+        push<DrawConstants>(cmd, passes.meter, DrawConstants{Mat4::identity(), frame, 0ul, Vec4{}});
+        cmd.dispatch(1u);
+        computeBarrier(cmd);
     }
 
     // Bloom: the HDR image halved, and halved again, each level blurred on the way (bloom_down.frag), then back up,
@@ -475,6 +579,331 @@ struct Renderer
             let i = BLOOM_LEVELS - 2L - k;
             levelPass(cmd, passes.bloomUp, bloomSet.sets[BLOOM_LEVELS + i], targets.bloomUp[i], frame, Vec4{});
         }
+    }
+
+    // Emission's glow (Flame's BlurRenderer, over its emissive target): the G-buffer's emission, halved and blurred
+    // across, then down (glow.frag), for the lighting pass to add round whatever glows. Its steps are two pixels at
+    // 720 rows: as much of the screen at any size. Without it, the glow is cleared, for the lighting to read nothing.
+    def renderGlow(cmd: vulkan::CommandBuffer&, on: bool, frame: uint64)
+    {
+        if (!on)
+        {
+            transition(cmd, targets.glowDown, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+            beginRendering(cmd, targets.glowDown.extent(), colorTarget(targets.glowDown.view), vk::ImageView{});
+            cmd.endRendering();
+            transition(cmd, targets.glowDown, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+            return;
+        }
+        let step = targets.extent.height as float32 / 360.0f;
+        levelPass(cmd, passes.glow, glowSet.sets[0], targets.glowAcross, frame,
+                  Vec4{step / targets.extent.width as float32, 0.0f, 0.0f, 0.0f});
+        levelPass(cmd, passes.glow, glowSet.sets[1], targets.glowDown, frame,
+                  Vec4{0.0f, step / targets.extent.height as float32, 0.0f, 0.0f});
+    }
+
+    // ---- the environment map
+
+    // Lights and reflects everything from the panorama `p` (flame::environment), and draws it as the sky, where the
+    // scene asks for it (Environment.map). Flame's EnvironmentMap held a sky, its reflections and its light, made
+    // beforehand (FlameEncoder, IrradianceRenderer); here the GPU makes them now: the sky, the panorama at its size
+    // with its mip levels (env_decode.frag); the reflections, half that size, a mip level for each roughness from 0
+    // to 1 (env_reflections.frag); and the light, LIGHT_SIZE by half that (env_light.frag).
+    def setEnvironment(p: const Panorama&) -> Result<void>
+    {
+        device.waitIdle();
+        let width = p.width as uint32;
+        let height = p.height as uint32;
+        let half = vk::Format::R16G16B16A16Sfloat;
+        let color = vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::Sampled;
+        let texels = attempt uploadTexture(device, width, height, vk::Format::R8G8B8A8Unorm, p.texels, false);
+        let skyMips = mipCount(width, height);
+        environmentSky = attempt texture(device, width, height, half,
+                                         color | vk::ImageUsageFlags::TransferSrc | vk::ImageUsageFlags::TransferDst, skyMips);
+        environmentReflections = attempt texture(device, halfOf(width), halfOf(height), half, color, REFLECTION_LEVELS as uint32);
+        environmentLight = attempt texture(device, LIGHT_SIZE, LIGHT_SIZE / 2u, half, color);
+        environmentSources.write(0L, 0u, texels.view, samplers.nearest);
+        environmentSources.write(1L, 0u, environmentSky.view, samplers.panorama);
+        // views of the levels drawn into: the sky's first, then each of the reflections'
+        let d = device.raw();
+        var views: List<vk::ImageView>;
+        views.append(attempt makeView(d, environmentSky.image, half, vk::ImageViewType::Type2D,
+                                      vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u}));
+        for (level in Range(REFLECTION_LEVELS))
+        {
+            views.append(attempt makeView(d, environmentReflections.image, half, vk::ImageViewType::Type2D,
+                                          vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, level as uint32, 1u, 0u, 1u}));
+        }
+        // the light sums up the sky's level 64 texels wide (or its last, if none is)
+        var lightLevel = 0u;
+        while (lightLevel + 1u < skyMips && (width >> (lightLevel + 1u)) >= 64u) { lightLevel++; }
+        let decode = &passes.environmentDecode;
+        let reflect = &passes.environmentReflections;
+        let shed = &passes.environmentLight;
+        let texelSet = environmentSources.sets[0];
+        let skySet = environmentSources.sets[1];
+        let sky = environmentSky.image;
+        let reflections = environmentReflections.image;
+        let light = &environmentLight;
+        attempt device.run((cmd) => {
+            let top = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u};
+            transition(cmd, sky, top, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+            panoramaPass(cmd, *decode, texelSet, views[0], vk::Extent2D{width, height}, Vec4{SKY_BRIGHTEST, 0.0f, 0.0f, 0.0f});
+            transition(cmd, sky, top, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::TransferDstOptimal);
+            if (skyMips > 1u)
+            {
+                transition(cmd, sky, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 1u, skyMips - 1u, 0u, 1u},
+                           vk::ImageLayout::Undefined, vk::ImageLayout::TransferDstOptimal);
+            }
+            mipChain(cmd, sky, width, height, skyMips);
+            var w = halfOf(width);
+            var h = halfOf(height);
+            for (level in Range(REFLECTION_LEVELS))
+            {
+                let range = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, level as uint32, 1u, 0u, 1u};
+                transition(cmd, reflections, range, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+                let roughness = level as float32 / (REFLECTION_LEVELS - 1L) as float32;
+                panoramaPass(cmd, *reflect, skySet, views[level + 1L], vk::Extent2D{w, h},
+                             Vec4{roughness, (level + 1L) as float32, 0.0f, 0.0f});
+                transition(cmd, reflections, range, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+                w = halfOf(w);
+                h = halfOf(h);
+            }
+            transition(cmd, *light, vk::ImageLayout::Undefined, vk::ImageLayout::ColorAttachmentOptimal);
+            panoramaPass(cmd, *shed, skySet, light.view, light.extent(), Vec4{lightLevel as float32, 0.0f, 0.0f, 0.0f});
+            transition(cmd, *light, vk::ImageLayout::ColorAttachmentOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        });
+        for (v in views) { vk::destroyImageView(d, v, null); }
+        environmentOn = true;
+        writeEnvironmentSet();
+        return;
+    }
+
+    def writeEnvironmentSet()
+    {
+        environmentSet.write(0L, 0u, environmentSky.view, samplers.panorama);
+        environmentSet.write(0L, 1u, environmentReflections.view, samplers.panorama);
+        environmentSet.write(0L, 2u, environmentLight.view, samplers.panorama);
+    }
+
+    // ---- global illumination (flame::gi)
+
+    // Gives the scene global illumination: its static models (those that cast shadows and neither turn nor
+    // dissolve) voxelized, the distance field flooded from them, the probes placed and settled (GI_SETTLE updates of
+    // every one), all on the GPU now; each frame after updates some of them. Call it once the scene is built, with
+    // its sun. (About a second, for Sponza on a laptop's GPU.)
+    def buildGlobalIllumination(scene: const Scene&) -> Result<void>
+    {
+        device.waitIdle();
+        // what stays put, and what it fills
+        var turning: List<(int64, Vec3)>;
+        for (e in scene.world: has[Transform, Model, Spin]) { turning.append((e.mesh, e.position)); }
+        var jobs: List<VoxelizeJob>;
+        var bounds: AABB;
+        for (e in scene.world: has[Transform, Model])
+        {
+            if (!e.castsShadows || e.dissolve >= 0L || meshes[e.mesh].skinned) { continue; }
+            var turns = false;
+            for (t in turning) { if (t.0 == e.mesh && nearv(t.1, e.position)) { turns = true; } }
+            if (turns) { continue; }
+            let world = e.matrix();
+            let b = meshes[e.mesh].bounds;
+            for (k in Range(8L))
+            {
+                bounds.enclose(world.transformPoint(Vec3{((k & 1L) != 0L) ? b.hi.x : b.lo.x, ((k & 2L) != 0L) ? b.hi.y : b.lo.y,
+                                                         ((k & 4L) != 0L) ? b.hi.z : b.lo.z}));
+            }
+            let m = &materials[e.material];
+            let triangles = (meshes[e.mesh].count / 3u) as int64;
+            jobs.append(VoxelizeJob{materialSets.sets[e.material],
+                                    VoxelizeConstants{world, meshes[e.mesh].vertices.address(), meshes[e.mesh].indices.address(),
+                                                      Vec4{}, Vec4{0.0f, 0.0f, 0.0f, triangles as float32},
+                                                      Vec4{m.uvScale, m.cutout ? 1.0f : 0.0f, 0.0f, m.maps[0].width as float32}},
+                                    ((triangles + 63L) / 64L) as uint32});
+        }
+        if (jobs.len() == 0L) { return Error("nothing for global illumination to light"); }
+        let grid = giGrid(bounds);
+        let dims = Vec4{grid.voxels.x as float32, grid.voxels.y as float32, grid.voxels.z as float32, grid.voxel};
+        for (i in Range(jobs.len()))
+        {
+            jobs[i].constants.grid = vec4(grid.origin, grid.voxel);
+            jobs[i].constants.dims = Vec4{dims.x, dims.y, dims.z, jobs[i].constants.dims.w};
+        }
+
+        // the volumes: those only building needs, then those kept
+        let nx = grid.voxels.x as uint32;
+        let ny = grid.voxels.y as uint32;
+        let nz = grid.voxels.z as uint32;
+        let storage = vk::ImageUsageFlags::Storage;
+        let sampled = vk::ImageUsageFlags::Sampled;
+        let cleared = vk::ImageUsageFlags::TransferDst;
+        let half = vk::Format::R16G16B16A16Sfloat;
+        let bytes = vk::Format::R8G8B8A8Unorm;
+        let surface = attempt volume(device, nx, ny, nz, vk::Format::R32Uint, storage | cleared);
+        let rawNormals = attempt volume(device, nx, ny, nz, bytes, storage | cleared);
+        let seedsA = attempt volume(device, nx, ny, nz, vk::Format::R32Uint, storage);
+        let seedsB = attempt volume(device, nx, ny, nz, vk::Format::R32Uint, storage);
+        var made = GiResources{grid: grid};
+        made.field = attempt volume(device, nx, ny, nz, half, storage | sampled);
+        made.normals = attempt volume(device, nx, ny, nz, bytes, storage | sampled);
+        made.probes = attempt volume(device, grid.probes.x as uint32, grid.probes.y as uint32, grid.probes.z as uint32, half,
+                                     storage | sampled);
+        let columns = grid.columns as uint32;
+        let rows = grid.rows() as uint32;
+        made.irradiance = attempt texture(device, columns * GI_IRRADIANCE_TILE as uint32, rows * GI_IRRADIANCE_TILE as uint32, half,
+                                          storage | sampled | cleared);
+        made.depths = attempt texture(device, columns * GI_DEPTH_TILE as uint32, rows * GI_DEPTH_TILE as uint32, half,
+                                      storage | sampled | cleared);
+        let batch = grid.probeCount() < GI_UPDATE ? grid.probeCount() : GI_UPDATE;
+        made.rays = attempt texture(device, GI_RAYS as uint32, batch as uint32, half, storage);
+        gi = take(made);
+        giBuilt = true;
+        writeGiSet();
+        giStore.writeStorage(0L, 0u, gi.rays.view);
+        giStore.writeStorage(0L, 1u, gi.irradiance.view);
+        giStore.writeStorage(0L, 2u, gi.depths.view);
+        giStore.writeStorage(0L, 3u, gi.probes.view);
+        for (b, v in enumerate([surface.view, rawNormals.view, seedsA.view, seedsB.view, gi.field.view, gi.normals.view]))
+        {
+            giBuild.writeStorage(0L, b as uint32, v);
+        }
+        // (the frame data placing the probes reads: the grid's)
+        stage(scene, 1.0f, 0L);
+        let frame = frameBuffers[0].address();
+
+        let (steps, inFirst) = floodSteps(maxi(grid.voxels.x, maxi(grid.voxels.y, grid.voxels.z)));
+        let images = [surface.image, rawNormals.image, seedsA.image, seedsB.image, gi.field.image, gi.normals.image, gi.probes.image,
+                      gi.irradiance.image, gi.depths.image, gi.rays.image];
+        let toClear = [rawNormals.image, gi.irradiance.image, gi.depths.image];
+        let surfaceImage = surface.image;
+        let voxelize = &passes.giVoxelize;
+        let seed = &passes.giSeed;
+        let flood = &passes.giFlood;
+        let field = &passes.giField;
+        let place = &passes.giPlace;
+        let buildSet = giBuild.sets[0];
+        let probeSets = [giStore.sets[0], environmentSet.sets[0], giSet.sets[0]];
+        let groups = [(nx + 3u) / 4u, (ny + 3u) / 4u, (nz + 3u) / 4u];
+        let probeGroups = ((grid.probeCount() + 63L) / 64L) as uint32;
+        attempt device.run((cmd) => {
+            let whole = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u};
+            for (image in images) { transition(cmd, image, whole, vk::ImageLayout::Undefined, vk::ImageLayout::General); }
+            var none: uint32[4];
+            for (k in Range(4L)) { none[k] = 0xFFFFFFFFu; }
+            var nothing = vk::ClearColorValue::ofUint32(none);
+            vk::cmdClearColorImage(cmd.raw, surfaceImage, vk::ImageLayout::General, &nothing, 1u, &whole);
+            var zero: vk::ClearColorValue;
+            for (image in toClear) { vk::cmdClearColorImage(cmd.raw, image, vk::ImageLayout::General, &zero, 1u, &whole); }
+            computeBarrier(cmd);
+            // every mesh's triangles, the nearest to each voxel winning it; then the winners' normals
+            bind(cmd, *voxelize);
+            for (pass in Range(2L))
+            {
+                for (job in jobs)
+                {
+                    bindSets(cmd, *voxelize, [job.set, buildSet]);
+                    var c = job.constants;
+                    c.material.z = pass as float32;
+                    push<VoxelizeConstants>(cmd, *voxelize, c);
+                    cmd.dispatch(job.groups);
+                }
+                computeBarrier(cmd);
+            }
+            // the flood, and the field it leaves
+            bind(cmd, *seed);
+            bindSet(cmd, *seed, buildSet);
+            push<FloodConstants>(cmd, *seed, FloodConstants{dims, Vec4{}});
+            cmd.dispatch(groups[0], groups[1], groups[2]);
+            computeBarrier(cmd);
+            bind(cmd, *flood);
+            bindSet(cmd, *flood, buildSet);
+            for (step in steps)
+            {
+                push<FloodConstants>(cmd, *flood, FloodConstants{dims, step});
+                cmd.dispatch(groups[0], groups[1], groups[2]);
+                computeBarrier(cmd);
+            }
+            bind(cmd, *field);
+            bindSet(cmd, *field, buildSet);
+            push<FloodConstants>(cmd, *field, FloodConstants{dims, Vec4{0.0f, inFirst ? 0.0f : 1.0f, 0.0f, 0.0f}});
+            cmd.dispatch(groups[0], groups[1], groups[2]);
+            computeBarrier(cmd);
+            // the probes, off the surfaces
+            bind(cmd, *place);
+            bindSets(cmd, *place, probeSets);
+            push<DrawConstants>(cmd, *place, DrawConstants{Mat4::identity(), frame, 0ul, Vec4{}});
+            cmd.dispatch(probeGroups);
+            computeBarrier(cmd);
+        });
+        // settling them: passes over every probe, the first taking its rays as they are, the rest keeping more and
+        // more of what the last left, light bouncing a little further each (a submission a pass)
+        let all = &passes;
+        for (pass in Range(GI_SETTLE))
+        {
+            let keep = pass == 0L ? 0.0f : 0.5f + 0.45f * pass as float32 / (GI_SETTLE - 1L) as float32;
+            attempt device.run((cmd) => {
+                var first = 0L;
+                while (first < grid.probeCount())
+                {
+                    let n = mini(batch, grid.probeCount() - first);
+                    traceProbes(cmd, *all, probeSets, frame, first, n, keep, pass);
+                    first += n;
+                }
+            });
+        }
+        gi.updates = GI_SETTLE;
+        return;
+    }
+
+    // Updates GI_UPDATE probes (or all, if there are fewer), in turn: their rays traced, then blended into the
+    // atlases, keeping GI_KEEP of what they held (each update's rays point other ways: over the last twenty or so, they
+    // cover the sphere smoothly).
+    def updateGlobalIllumination(cmd: vulkan::CommandBuffer&, frame: uint64)
+    {
+        let batch = gi.rays.height as int64;
+        computeBarrier(cmd);    // (after the last frame's lighting read the atlases)
+        traceProbes(cmd, passes, [giStore.sets[0], environmentSet.sets[0], giSet.sets[0]], frame, gi.next, batch,
+                    GI_KEEP, gi.updates);
+        gi.next = (gi.next + batch) % gi.grid.probeCount();
+        gi.updates++;
+    }
+
+    // Texels of nothing for the lighting to bind (and not read: FrameData.giCounts says so) until a scene has global
+    // illumination.
+    def placeholdGlobalIllumination() -> Result<void>
+    {
+        let half = vk::Format::R16G16B16A16Sfloat;
+        let usage = vk::ImageUsageFlags::Sampled | vk::ImageUsageFlags::TransferDst;
+        var none: GiResources;
+        none.irradiance = attempt texture(device, 1u, 1u, half, usage);
+        none.depths = attempt texture(device, 1u, 1u, half, usage);
+        none.probes = attempt volume(device, 1u, 1u, 1u, half, usage);
+        none.field = attempt volume(device, 1u, 1u, 1u, half, usage);
+        none.normals = attempt volume(device, 1u, 1u, 1u, vk::Format::R8G8B8A8Unorm, usage);
+        let images = [none.irradiance.image, none.depths.image, none.probes.image, none.field.image, none.normals.image];
+        attempt device.run((cmd) => {
+            let whole = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u};
+            var zero: vk::ClearColorValue;
+            for (image in images)
+            {
+                transition(cmd, image, whole, vk::ImageLayout::Undefined, vk::ImageLayout::General);
+                vk::cmdClearColorImage(cmd.raw, image, vk::ImageLayout::General, &zero, 1u, &whole);
+            }
+        });
+        gi = take(none);
+        giBuilt = false;
+        writeGiSet();
+        return;
+    }
+
+    // (every image global illumination keeps stays in General layout: the passes updating it store to them)
+    def writeGiSet()
+    {
+        let general = vk::ImageLayout::General;
+        giSet.write(0L, 0u, gi.irradiance.view, samplers.linear, general);
+        giSet.write(0L, 1u, gi.depths.view, samplers.linear, general);
+        giSet.write(0L, 2u, gi.probes.view, samplers.nearest, general);
+        giSet.write(0L, 3u, gi.field.view, samplers.linear, general);
+        giSet.write(0L, 4u, gi.normals.view, samplers.nearest, general);
     }
 
     // A screen-wide pass into all of `target` (of any size), left ready to be read.
@@ -525,15 +954,16 @@ struct Renderer
             dirs++;
         }
         // the point lights whose reach is in view (where their light fades to nothing: see lighting.frag), the nearest
-        // first
+        // first; or, where global illumination bounces their light, all of them, as the probes see round corners
         let clip = f.projection * f.view;
+        let bouncing = giBuilt && env.bounceLamps;
         var byDistance: List<(float32, int64)>;
         var bulbs: List<GpuPointLight>;
         for (e in scene.world: has[Transform, PointLight])
         {
             let r = e.radius * maxf(sqrtf(maxf(e.intensity, 0.0f) / 0.05f) - 1.0f, 0.0f);
             let reach = Vec3{r, r, r};
-            if (!inView(clip, Mat4::identity(), AABB{e.position - reach, e.position + reach}, true)) { continue; }
+            if (!bouncing && !inView(clip, Mat4::identity(), AABB{e.position - reach, e.position + reach}, true)) { continue; }
             byDistance.append((distance(e.position, eye.position), bulbs.len()));
             bulbs.append(GpuPointLight{vec4(e.position, e.radius), vec4(e.color, e.intensity)});
         }
@@ -549,13 +979,13 @@ struct Renderer
             spots++;
         }
         f.counts = Vec4{dirs as float32, points as float32, spots as float32, parallaxSteps};
-        // the area lights whose reach is in view, the nearest first
+        // the area lights whose reach is in view (or all of them, as above), the nearest first
         var nearest: List<(float32, int64)>;
         var lit: List<GpuAreaLight>;
         for (e in scene.world: has[Transform, AreaLight])
         {
             let reach = Vec3{e.range, e.range, e.range};
-            if (!inView(clip, Mat4::identity(), AABB{e.position - reach, e.position + reach}, true)) { continue; }
+            if (!bouncing && !inView(clip, Mat4::identity(), AABB{e.position - reach, e.position + reach}, true)) { continue; }
             nearest.append((distance(e.position, eye.position), lit.len()));
             lit.append(GpuAreaLight{vec4(e.position, e.range), vec4(e.right() * (e.width * 0.5f), e.twoSided ? 1.0f : 0.0f),
                                     vec4(e.up() * (e.height * 0.5f), 0.0f), vec4(e.color, e.intensity)});
@@ -563,9 +993,36 @@ struct Renderer
         sortBy(nearest, (a, b) => a.0 < b.0);
         let areas = !rectanglesOn ? 0L : nearest.len() < MAX_AREA_LIGHTS ? nearest.len() : MAX_AREA_LIGHTS;
         for (i in Range(areas)) { f.areaLights[i] = lit[nearest[i].1]; }
-        f.extra = Vec4{areas as float32, bloomOn ? env.bloom : 0.0f, 0.0f, 0.0f};
+        f.extra = Vec4{areas as float32, bloomOn ? env.bloom : 0.0f, bloomOn ? env.glow : 0.0f, 0.0f};
+        f.environment = Vec4{environmentOn ? env.map : 0.0f, env.mapTurn, 0.0f, 0.0f};
+        if (giBuilt)
+        {
+            let g = &gi.grid;
+            f.giProbes = vec4(g.probeOrigin, g.spacing);
+            f.giCounts = Vec4{g.probes.x as float32, g.probes.y as float32, g.probes.z as float32, giOn ? 1.0f : 0.0f};
+            f.giVolume = vec4(g.origin, g.voxel);
+            f.giVolumeSize = Vec4{g.voxels.x as float32, g.voxels.y as float32, g.voxels.z as float32, g.columns as float32};
+            f.giParams = giBiases(*g);
+            f.giParams.w = env.bounceLamps ? 1.0f : 0.0f;
+        }
+        for (i in Range(dissolving(scene)))
+        {
+            let d = &scene.dissolves[i];
+            f.dissolves[i] = GpuDissolve{Vec4{d.amount, maxf(d.edge, 0.0001f), d.scale, 0.0f}, vec4(d.color, d.glow)};
+        }
 
         let sunDir = dirs > 0L ? xyz(f.dirLights[0].direction) : Vec3{0.0f, -1.0f, 0.0f};
+        if (env.autoExposure > 0.0f)
+        {
+            // (adapting over the time since the last frame; at once on the first, or after a jump. Eyes adapt to
+            // less light than a day's only partly: once the sun is down, the middle of the view is made dimmer, down
+            // to a quarter as bright at night, which stays night, however far the camera could adapt.)
+            let dt = scene.time - exposureTime;
+            let over = exposureTime < 0.0f || dt <= 0.0f || dt > 0.5f ? 0.0f : dt;
+            let daylight = dirs > 0L ? smoothstepf(-0.15f, 0.1f, -sunDir.y) : 1.0f;
+            f.exposure = Vec4{env.autoExposure * (0.25f + 0.75f * daylight), over, env.exposure * 0.25f, env.exposure * 16.0f};
+            exposureTime = scene.time;
+        }
         let (matrices, splits) = cascades(f.inverseView, camera, aspect, sunDir, shadowDistance);
         for (c in Range(CASCADES)) { f.cascadeViewProjection[c] = matrices[c]; }
         f.cascadeSplits = splits;
@@ -633,6 +1090,15 @@ struct Renderer
         return (coarse.count / 3u) as int64;
     }
 
+    // Which of the frame's dissolves cuts away a model whose Model.dissolve is `which`, or -1 if none does (none,
+    // past those the frame holds, or one whose noise isn't a material).
+    def dissolveOf(scene: const Scene&, which: int64) -> int64
+    {
+        if (which < 0L || which >= dissolving(scene)) { return -1L; }
+        let noise = scene.dissolves[which].noise;
+        return noise >= 0L && noise < materials.len() ? which : -1L;
+    }
+
     def renderShadows(cmd: vulkan::CommandBuffer&, scene: const Scene&, frame: uint64, joints: uint64, offsets: const List<int64>&)
     {
         // (with the sun down, nothing to cast: the cascades only cleared, to no shadow)
@@ -652,15 +1118,18 @@ struct Renderer
                 cmd.endRendering();
                 continue;
             }
-            // what is solid, then what is cut out (with its material, whose alpha says where it is)
+            // what is solid, then what is cut out (with its material, whose alpha says where it is) or dissolving
+            // (with its noise)
             for (cutout in [false, true])
             {
-                if (cutout && cutouts == 0L) { continue; }
+                if (cutout && cutouts == 0L && dissolving(scene) == 0L) { continue; }
                 let p = cutout ? &passes.shadowCutout : &passes.shadow;
                 bind(cmd, *p);
                 for (e in scene.world: has[Transform, Model])
                 {
-                    if (!e.castsShadows || materials[e.material].cutout != cutout) { continue; }
+                    let d = dissolveOf(scene, e.dissolve);
+                    let alpha = materials[e.material].cutout;
+                    if (!e.castsShadows || (alpha || d >= 0L) != cutout) { continue; }
                     let world = e.matrix();
                     // (only the box's sides: what is in front of or behind it still casts into it, its depth clamped;
                     // and nothing farther off than it's drawn)
@@ -669,9 +1138,15 @@ struct Renderer
                         stats.culled++;
                         continue;
                     }
-                    if (cutout) { bindSets(cmd, *p, [materialSets.sets[e.material]]); }
+                    if (cutout)
+                    {
+                        let noise = d >= 0L ? scene.dissolves[d].noise : e.material;
+                        bindSets(cmd, *p, [materialSets.sets[e.material], materialSets.sets[noise]]);
+                    }
                     let constants = DrawConstants{world, frame, 0ul, Vec4{0.0f, 0.0f, cutout ? materials[e.material].uvScale : 1.0f,
-                                                                          c as float32}};
+                                                                          c as float32},
+                                                  Vec4{0.0f, 0.0f, 0.0f, (d + 1L) as float32},
+                                                  Vec4{0.0f, 0.0f, 0.0f, alpha ? 1.0f : 0.0f}};
                     // (cells up to two texels wide: the shadows' blur spreads over more; none for what is cut out,
                     // whose coarser versions' uvs, averaged, would no longer say where it is)
                     let level = coarserOn && !cutout ? coarsestFor(meshes[e.mesh], world, cascadeTexel[c] * 2.0f) : -1L;
@@ -709,16 +1184,17 @@ struct Renderer
                       Attachment{targets.detail.view, vulkan::Color{1.0f, 0.0f, 1.0f, 1.0f}},
                       Attachment{targets.emissive.view, vulkan::Color{0.0f, 0.0f, 0.0f, 0.0f}}];
         beginRendering(cmd, targets.extent, colors, targets.depth.view);
-        // what is solid, then what is cut out (behind the solid, much of it fails the depth test early)
+        // what is solid, then what is cut out or dissolving (behind the solid, much of it fails the depth test early)
         for (cutout in [false, true])
         {
-            if (cutout && cutouts == 0L) { continue; }
+            if (cutout && cutouts == 0L && dissolving(scene) == 0L) { continue; }
             let p = cutout ? &passes.gbufferCutout : &passes.gbuffer;
             bind(cmd, *p);
             for (e in scene.world: has[Transform, Model])
             {
                 let m = e.material;
-                if (materials[m].cutout != cutout) { continue; }
+                let d = dissolveOf(scene, e.dissolve);
+                if ((materials[m].cutout || d >= 0L) != cutout) { continue; }
                 let world = e.matrix();
                 if (cullingOn && (!inView(cameraClip, world, meshes[e.mesh].bounds, true) || beyond(e.reach, world, meshes[e.mesh].bounds)))
                 {
@@ -728,14 +1204,18 @@ struct Renderer
                 let layered = materials[m].layers.len() == 2L;
                 let second = layered ? materials[m].layers[0] : m;
                 let third = layered ? materials[m].layers[1] : m;
-                bindSets(cmd, *p, [materialSets.sets[m], materialSets.sets[second], materialSets.sets[third]]);
+                // (a dissolve's noise in place of the second layer: ground doesn't dissolve)
+                let noise = d >= 0L ? scene.dissolves[d].noise : second;
+                bindSets(cmd, *p, [materialSets.sets[m], materialSets.sets[noise], materialSets.sets[third]]);
                 // far off, a coarser version whose cells are at most a pixel and a half wide (not of what is cut out)
                 let level = coarserOn && !cutout && meshes[e.mesh].coarser.len() > 0L ?
                             coarsestFor(meshes[e.mesh], world, distanceTo(cameraAt, world, meshes[e.mesh].bounds) * pixelSpread * 1.5f) : -1L;
                 stats.triangles += drawLevel(cmd, *p, meshes[e.mesh], level,
                          DrawConstants{world, frame, 0ul, Vec4{materials[m].emission, parallaxOn ? materials[m].parallax : 0.0f, materials[m].uvScale,
-                                                               materials[m].flow}, Vec4{materials[m].wetBelow, materials[m].wetBand, materials[m].variation, 0.0f},
-                                       Vec4{materials[second].uvScale, materials[third].uvScale, layered ? 1.0f : 0.0f, 0.0f}});
+                                                               materials[m].flow},
+                                       Vec4{materials[m].wetBelow, materials[m].wetBand, materials[m].variation, (d + 1L) as float32},
+                                       Vec4{materials[second].uvScale, materials[third].uvScale, layered ? 1.0f : 0.0f,
+                                            materials[m].cutout ? 1.0f : 0.0f}});
                 stats.draws++;
             }
         }
@@ -764,16 +1244,69 @@ struct Renderer
     }
 
     // A pass over the whole screen into `target`, reading `set` (and `params`, as the draw's material).
+    // (`environment`: the pass reads the environment map too, as set 1, and global illumination, as set 2)
     def fullscreen(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, target: vk::ImageView, frame: uint64,
-                   params: Vec4 = Vec4{})
+                   params: Vec4 = Vec4{}, environment: bool = false)
     {
         beginRendering(cmd, targets.extent, colorTarget(target), vk::ImageView{});
         bind(cmd, p);
         bindSet(cmd, p, set);
+        if (environment)
+        {
+            bindSet(cmd, p, environmentSet.sets[0], 1u);
+            bindSet(cmd, p, giSet.sets[0], 2u);
+        }
         push<DrawConstants>(cmd, p, DrawConstants{Mat4::identity(), frame, 0ul, params});
         cmd.draw(3u);
         cmd.endRendering();
     }
+}
+
+// Global illumination's update of `n` probes from probe `first` on (round the grid): their rays traced (turned by
+// the rotation `seed` picks), then blended into the atlases, keeping `keep` of what they held. `sets`: what the
+// probes' passes read (Passes.giTrace's sets).
+def traceProbes(cmd: vulkan::CommandBuffer&, passes: const Passes&, sets: const List<vk::DescriptorSet>&, frame: uint64,
+                first: int64, n: int64, keep: float32, seed: int64)
+{
+    let constants = DrawConstants{Mat4::identity(), frame, 0ul,
+                                  Vec4{first as float32, n as float32, (seed % 16777216L) as float32, keep}};
+    bind(cmd, passes.giTrace);
+    bindSets(cmd, passes.giTrace, sets);
+    push<DrawConstants>(cmd, passes.giTrace, constants);
+    cmd.dispatch((GI_RAYS / 64L) as uint32, n as uint32);
+    computeBarrier(cmd);
+    for (p in [&passes.giIrradiance, &passes.giDepth])
+    {
+        bind(cmd, *p);
+        bindSets(cmd, *p, sets);
+        push<DrawConstants>(cmd, *p, constants);
+        cmd.dispatch(n as uint32);
+    }
+    computeBarrier(cmd);
+}
+
+// A screen-wide pass making part of an environment map (Renderer::setEnvironment) into `view`, `extent` big.
+def panoramaPass(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, view: vk::ImageView,
+                 extent: vk::Extent2D, params: Vec4)
+{
+    beginRendering(cmd, extent, colorTarget(view), vk::ImageView{});
+    bind(cmd, p);
+    bindSet(cmd, p, set);
+    push<DrawConstants>(cmd, p, DrawConstants{Mat4::identity(), 0ul, 0ul, params});
+    cmd.draw(3u);
+    cmd.endRendering();
+}
+
+// A texel of black, for an environment map that isn't there.
+def blackTexture(device: const vulkan::Device&) -> Result<Texture>
+{
+    return uploadTexture(device, 1u, 1u, vk::Format::R16G16B16A16Sfloat, List<uint8>::filled(0 as uint8, 8L), false);
+}
+
+// How many of the scene's dissolves the frame holds.
+def dissolving(scene: const Scene&) -> int64
+{
+    return scene.dissolves.len() < MAX_DISSOLVES ? scene.dissolves.len() : MAX_DISSOLVES;
 }
 
 // ---- making one
@@ -800,7 +1333,10 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
                ssaoLayout: vk::DescriptorSetLayout, blurLayout: vk::DescriptorSetLayout,
                lightingLayout: vk::DescriptorSetLayout, reflectionsLayout: vk::DescriptorSetLayout,
                tonemapLayout: vk::DescriptorSetLayout, fxaaLayout: vk::DescriptorSetLayout,
-               bloomLayout: vk::DescriptorSetLayout) -> Result<Passes>
+               bloomLayout: vk::DescriptorSetLayout, glowLayout: vk::DescriptorSetLayout,
+               environmentLayout: vk::DescriptorSetLayout, sourceLayout: vk::DescriptorSetLayout,
+               giLayout: vk::DescriptorSetLayout, giStoreLayout: vk::DescriptorSetLayout,
+               giBuildLayout: vk::DescriptorSetLayout, meterLayout: vk::DescriptorSetLayout) -> Result<Passes>
 {
     let gbufferVert = attempt shader(device, dir, "gbuffer.vert");
     let gbufferSkinnedVert = attempt shader(device, dir, "gbuffer_skinned.vert");
@@ -820,6 +1356,19 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
     let fxaaFrag = attempt shader(device, dir, "fxaa.frag");
     let bloomDownFrag = attempt shader(device, dir, "bloom_down.frag");
     let bloomUpFrag = attempt shader(device, dir, "bloom_up.frag");
+    let glowFrag = attempt shader(device, dir, "glow.frag");
+    let decodeFrag = attempt shader(device, dir, "env_decode.frag");
+    let reflectionsOfFrag = attempt shader(device, dir, "env_reflections.frag");
+    let lightFrag = attempt shader(device, dir, "env_light.frag");
+    let voxelizeComp = attempt shader(device, dir, "gi_voxelize.comp");
+    let seedComp = attempt shader(device, dir, "gi_seed.comp");
+    let floodComp = attempt shader(device, dir, "gi_flood.comp");
+    let fieldComp = attempt shader(device, dir, "gi_field.comp");
+    let placeComp = attempt shader(device, dir, "gi_probes.comp");
+    let traceComp = attempt shader(device, dir, "gi_trace.comp");
+    let irradianceComp = attempt shader(device, dir, "gi_irradiance.comp");
+    let depthComp = attempt shader(device, dir, "gi_depth.comp");
+    let meterComp = attempt shader(device, dir, "meter.comp");
 
     let push = sizeof(DrawConstants) as uint32;
     let gbufferFormats = [vk::Format::R16G16B16A16Sfloat, vk::Format::R8G8B8A8Srgb, vk::Format::R8G8B8A8Unorm,
@@ -839,6 +1388,13 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
         return PipelineDesc{vertex: screen.raw, fragment: fragment, colorFormats: [format], pushConstantBytes: push,
                             setLayouts: [set]};
     };
+    // (the lighting and reflections, which read the environment map as set 1 and global illumination as set 2)
+    let litPass = (fragment: vk::ShaderModule, set: vk::DescriptorSetLayout) => {
+        return PipelineDesc{vertex: screen.raw, fragment: fragment, colorFormats: [vk::Format::R16G16B16A16Sfloat],
+                            pushConstantBytes: push, setLayouts: [set, environmentLayout, giLayout]};
+    };
+    // (global illumination's: building it, and the probes' passes, which read what the lighting does)
+    let probePass = [giStoreLayout, environmentLayout, giLayout];
     return Passes{
         // (three material sets: a layered ground's three layers; anything else binds its own three times)
         attempt pipeline(device, geometry(gbufferVert.raw, gbufferFrag.raw, gbufferFormats, false, [materialLayout, materialLayout, materialLayout], false, false)),
@@ -847,14 +1403,28 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
         attempt pipeline(device, geometry(shadowSkinnedVert.raw, shadowFrag.raw, [vk::Format::R32G32Sfloat], true, List<vk::DescriptorSetLayout>(), true, false)),
         attempt pipeline(device, screenPass(ssaoFrag.raw, vk::Format::R8Unorm, ssaoLayout)),
         attempt pipeline(device, screenPass(blurFrag.raw, vk::Format::R8Unorm, blurLayout)),
-        attempt pipeline(device, screenPass(lightingFrag.raw, vk::Format::R16G16B16A16Sfloat, lightingLayout)),
-        attempt pipeline(device, screenPass(reflectionsFrag.raw, vk::Format::R16G16B16A16Sfloat, reflectionsLayout)),
+        attempt pipeline(device, litPass(lightingFrag.raw, lightingLayout)),
+        attempt pipeline(device, litPass(reflectionsFrag.raw, reflectionsLayout)),
         attempt pipeline(device, screenPass(tonemapFrag.raw, vk::Format::R8G8B8A8Srgb, tonemapLayout)),
         attempt pipeline(device, screenPass(fxaaFrag.raw, output, fxaaLayout)),
         attempt pipeline(device, geometry(gbufferVert.raw, gbufferCutoutFrag.raw, gbufferFormats, false, [materialLayout, materialLayout, materialLayout], false, false)),
-        attempt pipeline(device, geometry(shadowCutoutVert.raw, shadowCutoutFrag.raw, [vk::Format::R32G32Sfloat], false, [materialLayout], true, true)),
+        // (two: the material's, and a dissolve's noise)
+        attempt pipeline(device, geometry(shadowCutoutVert.raw, shadowCutoutFrag.raw, [vk::Format::R32G32Sfloat], false, [materialLayout, materialLayout], true, true)),
         attempt pipeline(device, screenPass(bloomDownFrag.raw, vk::Format::R16G16B16A16Sfloat, bloomLayout)),
-        attempt pipeline(device, screenPass(bloomUpFrag.raw, vk::Format::R16G16B16A16Sfloat, bloomLayout))};
+        attempt pipeline(device, screenPass(bloomUpFrag.raw, vk::Format::R16G16B16A16Sfloat, bloomLayout)),
+        attempt pipeline(device, screenPass(glowFrag.raw, vk::Format::R16G16B16A16Sfloat, glowLayout)),
+        attempt pipeline(device, screenPass(decodeFrag.raw, vk::Format::R16G16B16A16Sfloat, sourceLayout)),
+        attempt pipeline(device, screenPass(reflectionsOfFrag.raw, vk::Format::R16G16B16A16Sfloat, sourceLayout)),
+        attempt pipeline(device, screenPass(lightFrag.raw, vk::Format::R16G16B16A16Sfloat, sourceLayout)),
+        attempt computePipeline(device, voxelizeComp.raw, push, [materialLayout, giBuildLayout]),
+        attempt computePipeline(device, seedComp.raw, push, [giBuildLayout]),
+        attempt computePipeline(device, floodComp.raw, push, [giBuildLayout]),
+        attempt computePipeline(device, fieldComp.raw, push, [giBuildLayout]),
+        attempt computePipeline(device, placeComp.raw, push, probePass),
+        attempt computePipeline(device, traceComp.raw, push, probePass),
+        attempt computePipeline(device, irradianceComp.raw, push, probePass),
+        attempt computePipeline(device, depthComp.raw, push, probePass),
+        attempt computePipeline(device, meterComp.raw, push, [meterLayout])};
 }
 
 // A renderer drawing into images of `output` format, `width` by `height` to start with, with the shaders' SPIR-V
@@ -865,15 +1435,25 @@ def makeRenderer(device: const vulkan::Device&, output: vk::Format, width: uint3
     let materialSets = attempt descriptors(device, 4u, MAX_MATERIALS);
     let ssaoSet = attempt descriptors(device, 2u);
     let blurSet = attempt descriptors(device, 1u);
-    let lightingSet = attempt descriptors(device, 9u);
+    let lightingSet = attempt descriptors(device, 10u);
     let reflectionsSet = attempt descriptors(device, 6u);
-    let tonemapSet = attempt descriptors(device, 2u);
+    let tonemapSet = attempt descriptors(device, 3u);
     let bloomSet = attempt descriptors(device, 2u, (2L * BLOOM_LEVELS - 1L) as uint32);
+    let glowSet = attempt descriptors(device, 1u, 2u);
     let fxaaSet = attempt descriptors(device, 1u);
+    var environmentSet = attempt descriptors(device, 3u);
+    var environmentSources = attempt descriptors(device, 1u, 2u);
+    var giSet = attempt descriptors(device, 5u);
+    var giStore = attempt descriptorsOf(device, List<vk::DescriptorType>::filled(vk::DescriptorType::StorageImage, 4L));
+    var giBuild = attempt descriptorsOf(device, List<vk::DescriptorType>::filled(vk::DescriptorType::StorageImage, 6L));
+    var meterSet = attempt descriptorsOf(device, [vk::DescriptorType::CombinedImageSampler, vk::DescriptorType::StorageImage]);
     let passes = attempt makePasses(device, shaderDir, output, materialSets.layout, ssaoSet.layout, blurSet.layout,
-                                    lightingSet.layout, reflectionsSet.layout, tonemapSet.layout, fxaaSet.layout, bloomSet.layout);
+                                    lightingSet.layout, reflectionsSet.layout, tonemapSet.layout, fxaaSet.layout, bloomSet.layout,
+                                    glowSet.layout, environmentSet.layout, environmentSources.layout, giSet.layout,
+                                    giStore.layout, giBuild.layout, meterSet.layout);
     let samplers = Samplers{attempt sampler(device, true, false), attempt sampler(device, false, false),
-                            attempt sampler(device, true, true, 8.0f), attempt sampler(device, true, false, 1.0f, true)};
+                            attempt sampler(device, true, true, 8.0f), attempt sampler(device, true, false, 1.0f, true),
+                            attempt panoramaSampler(device)};
     let moments = attempt texture(device, SHADOW_SIZE, SHADOW_SIZE, vk::Format::R32G32Sfloat,
                                   vk::ImageUsageFlags::ColorAttachment | vk::ImageUsageFlags::Sampled, 1u, CASCADES as uint32);
     let shadowDepth = attempt texture(device, SHADOW_SIZE, SHADOW_SIZE, vk::Format::D32Sfloat, vk::ImageUsageFlags::DepthStencilAttachment);
@@ -885,14 +1465,37 @@ def makeRenderer(device: const vulkan::Device&, output: vk::Format, width: uint3
         joints.append(attempt device.buffer((MAX_JOINT_MATRICES * sizeof(Mat4)) as uint64, vk::BufferUsageFlags::ShaderDeviceAddress,
                                             vulkan::Memory::Upload));
     }
-    var out = Renderer{device, output, passes, samplers, materialSets, ssaoSet, blurSet, lightingSet, reflectionsSet, tonemapSet, bloomSet, fxaaSet,
-                       attempt makeTargets(device, width, height), moments, shadowDepth, frames, joints};
+    var out = Renderer{device, output, passes, samplers, materialSets, ssaoSet, blurSet, lightingSet, reflectionsSet, tonemapSet, bloomSet,
+                       glowSet, fxaaSet, attempt makeTargets(device, width, height), moments, shadowDepth, frames, joints};
     // the area lights' table, as two 64x64 images of four floats
     let table = attempt readTable(shaderDir + "ltc.bin");
     let size = LTC_SIZE as uint32;
     out.ltcInverses = attempt uploadTexture(device, size, size, vk::Format::R32G32B32A32Sfloat, bytesOf(table.inverses), false);
     out.ltcAmplitudes = attempt uploadTexture(device, size, size, vk::Format::R32G32B32A32Sfloat, bytesOf(table.amplitudes), false);
+    // automatic exposure's: none adapted to yet
+    out.meterSet = take(meterSet);
+    out.exposure = attempt texture(device, 1u, 1u, vk::Format::R32Sfloat,
+                                   vk::ImageUsageFlags::Storage | vk::ImageUsageFlags::Sampled | vk::ImageUsageFlags::TransferDst);
+    let exposureImage = out.exposure.image;
+    attempt device.run((cmd) => {
+        let whole = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 1u};
+        var zero: vk::ClearColorValue;
+        transition(cmd, exposureImage, whole, vk::ImageLayout::Undefined, vk::ImageLayout::General);
+        vk::cmdClearColorImage(cmd.raw, exposureImage, vk::ImageLayout::General, &zero, 1u, &whole);
+    });
     out.writePassSets();
+    // no environment map, until a scene sets one
+    out.environmentSet = take(environmentSet);
+    out.environmentSources = take(environmentSources);
+    out.environmentSky = attempt blackTexture(device);
+    out.environmentReflections = attempt blackTexture(device);
+    out.environmentLight = attempt blackTexture(device);
+    out.writeEnvironmentSet();
+    // no global illumination, until a scene builds it
+    out.giSet = take(giSet);
+    out.giStore = take(giStore);
+    out.giBuild = take(giBuild);
+    attempt out.placeholdGlobalIllumination();
     return out;
 }
 
@@ -1094,6 +1697,8 @@ test "culling keeps what the camera may see and skips what is behind it, beside 
 test "the frame data is laid out as the shaders read it"
 {
     // matrices, vectors, cascades, splits; directional, point and spot lights; the area lights' count, and them
-    expectEq(sizeof(FrameData), 4L * 64L + 8L * 16L + 4L * 64L + 16L + 4L * 32L + 64L * 32L + 8L * 64L + 16L + 64L * 64L);
+    // and the dissolves; the environment map; global illumination; automatic exposure
+    expectEq(sizeof(FrameData), 4L * 64L + 8L * 16L + 4L * 64L + 16L + 4L * 32L + 64L * 32L + 8L * 64L + 16L + 64L * 64L +
+                                8L * 32L + 16L + 5L * 16L + 16L);
     expectEq(sizeof(DrawConstants), 128L);       // (all the push constants Vulkan promises)
 }

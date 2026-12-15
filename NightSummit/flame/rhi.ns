@@ -2,8 +2,9 @@
 //
 // The vulkan package gives the device, buffers, shader modules, command buffers and the swapchain. This adds what a
 // deferred renderer needs on top: textures with mip levels and layers (a shadow map's cascades), uploaded and
-// mipmapped; samplers with anisotropic filtering; descriptor sets of textures; and pipelines that draw into several
-// color targets at once (the G-buffer). Each object keeps the device alive and frees its Vulkan handles when dropped.
+// mipmapped, and volumes (3D textures); samplers with anisotropic filtering; descriptor sets of textures, sampled or
+// stored to; pipelines that draw into several color targets at once (the G-buffer), and compute pipelines. Each object
+// keeps the device alive and frees its Vulkan handles when dropped.
 
 import std::collections;
 import std::string;
@@ -25,6 +26,7 @@ struct Texture
     var height: uint32;
     var mips: uint32 = 1u;
     var layers: uint32 = 1u;
+    var depth: uint32 = 1u;                 // a volume's depth (1 for a 2D texture)
 
     // (a zeroed Texture, one moved out of, has nothing to destroy, and no device)
     def drop()
@@ -93,6 +95,33 @@ def texture(device: const vulkan::Device&, width: uint32, height: uint32, format
     return out;
 }
 
+// A volume, `width` by `height` by `depth` texels, for `usage`, without mip levels.
+def volume(device: const vulkan::Device&, width: uint32, height: uint32, depth: uint32, format: vk::Format, usage: uint32)
+    -> Result<Texture>
+{
+    var info = vk::ImageCreateInfo{imageType: vk::ImageType::Type3D, format: format,
+                                   extent: vk::Extent3D{width, height, depth}, mipLevels: 1u, arrayLayers: 1u,
+                                   samples: vk::SampleCountFlags::Count1, tiling: vk::ImageTiling::Optimal,
+                                   usage: usage, sharingMode: vk::SharingMode::Exclusive,
+                                   initialLayout: vk::ImageLayout::Undefined};
+    var out = Texture{device, format: format, width: width, height: height, depth: depth};
+    let d = device.raw();
+    attempt vulkan::check(vk::createImage(d, &info, null, &out.image)) else "making a volume";
+    var needs: vk::MemoryRequirements;
+    vk::getImageMemoryRequirements(d, out.image, &needs);
+    var type = 0u;
+    match device.physical().memoryType(needs.memoryTypeBits, vk::MemoryPropertyFlags::DeviceLocal)
+    {
+        Some(t) => type = t,
+        None => return Error("no device memory for a volume"),
+    }
+    var alloc = vk::MemoryAllocateInfo{allocationSize: needs.size, memoryTypeIndex: type};
+    attempt vulkan::check(vk::allocateMemory(d, &alloc, null, &out.memory)) else "allocating a volume's memory";
+    attempt vulkan::check(vk::bindImageMemory(d, out.image, out.memory, 0ul)) else "binding a volume's memory";
+    out.view = attempt makeView(d, out.image, format, vk::ImageViewType::Type3D, out.whole());
+    return out;
+}
+
 // Moves part of a texture (`range`) to another layout, after everything before it and before everything after.
 def transition(cmd: vulkan::CommandBuffer&, image: vk::Image, range: vk::ImageSubresourceRange, from: vk::ImageLayout,
                to: vk::ImageLayout)
@@ -135,30 +164,37 @@ def uploadTexture(device: const vulkan::Device&, width: uint32, height: uint32, 
         var region = vk::BufferImageCopy{imageSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, 0u, 0u, 1u},
                                          imageExtent: vk::Extent3D{width, height, 1u}};
         vk::cmdCopyBufferToImage(cmd.raw, staging.raw, image, vk::ImageLayout::TransferDstOptimal, 1u, &region);
-        var w = width as int32;
-        var h = height as int32;
-        for (var level = 1u; level < mips; level++)
-        {
-            transition(cmd, image, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, level - 1u, 1u, 0u, 1u},
-                       vk::ImageLayout::TransferDstOptimal, vk::ImageLayout::TransferSrcOptimal);
-            let nw = w > 1 ? w / 2 : 1;
-            let nh = h > 1 ? h / 2 : 1;
-            var blit = vk::ImageBlit{
-                srcSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, level - 1u, 0u, 1u},
-                srcOffsets: [vk::Offset3D{0, 0, 0}, vk::Offset3D{w, h, 1}],
-                dstSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, level, 0u, 1u},
-                dstOffsets: [vk::Offset3D{0, 0, 0}, vk::Offset3D{nw, nh, 1}]};
-            vk::cmdBlitImage(cmd.raw, image, vk::ImageLayout::TransferSrcOptimal, image, vk::ImageLayout::TransferDstOptimal,
-                             1u, &blit, vk::Filter::Linear);
-            transition(cmd, image, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, level - 1u, 1u, 0u, 1u},
-                       vk::ImageLayout::TransferSrcOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
-            w = nw;
-            h = nh;
-        }
-        transition(cmd, image, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, mips - 1u, 1u, 0u, 1u},
-                   vk::ImageLayout::TransferDstOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        mipChain(cmd, image, width, height, mips);
     });
     return out;
+}
+
+// Makes an image's mip levels after the first by halving, each from the one before. Every level starts in
+// TransferDstOptimal layout and ends ready to sample (ShaderReadOnlyOptimal).
+def mipChain(cmd: vulkan::CommandBuffer&, image: vk::Image, width: uint32, height: uint32, mips: uint32)
+{
+    var w = width as int32;
+    var h = height as int32;
+    for (var level = 1u; level < mips; level++)
+    {
+        transition(cmd, image, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, level - 1u, 1u, 0u, 1u},
+                   vk::ImageLayout::TransferDstOptimal, vk::ImageLayout::TransferSrcOptimal);
+        let nw = w > 1 ? w / 2 : 1;
+        let nh = h > 1 ? h / 2 : 1;
+        var blit = vk::ImageBlit{
+            srcSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, level - 1u, 0u, 1u},
+            srcOffsets: [vk::Offset3D{0, 0, 0}, vk::Offset3D{w, h, 1}],
+            dstSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, level, 0u, 1u},
+            dstOffsets: [vk::Offset3D{0, 0, 0}, vk::Offset3D{nw, nh, 1}]};
+        vk::cmdBlitImage(cmd.raw, image, vk::ImageLayout::TransferSrcOptimal, image, vk::ImageLayout::TransferDstOptimal,
+                         1u, &blit, vk::Filter::Linear);
+        transition(cmd, image, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, level - 1u, 1u, 0u, 1u},
+                   vk::ImageLayout::TransferSrcOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
+        w = nw;
+        h = nh;
+    }
+    transition(cmd, image, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, mips - 1u, 1u, 0u, 1u},
+               vk::ImageLayout::TransferDstOptimal, vk::ImageLayout::ShaderReadOnlyOptimal);
 }
 
 // ---- samplers
@@ -194,7 +230,21 @@ def sampler(device: const vulkan::Device&, linear: bool = true, repeat: bool = f
     return out;
 }
 
-// ---- descriptor sets: `sets` of them, each `count` textures with their samplers (bindings 0 to count - 1)
+// For a panorama (flame::environment): filtered through its mip levels, repeating across, where the compass comes
+// round again, but not down, past its poles.
+def panoramaSampler(device: const vulkan::Device&) -> Result<Sampler>
+{
+    var info = vk::SamplerCreateInfo{magFilter: vk::Filter::Linear, minFilter: vk::Filter::Linear,
+                                     mipmapMode: vk::SamplerMipmapMode::Linear, addressModeU: vk::SamplerAddressMode::Repeat,
+                                     addressModeV: vk::SamplerAddressMode::ClampToEdge,
+                                     addressModeW: vk::SamplerAddressMode::ClampToEdge, maxLod: 1000.0f};
+    var out = Sampler{device};
+    attempt vulkan::check(vk::createSampler(device.raw(), &info, null, &out.raw)) else "making a sampler";
+    return out;
+}
+
+// ---- descriptor sets: `sets` of them, each `count` textures with their samplers (bindings 0 to count - 1); or, made
+// by descriptorsOf, of other kinds too, a kind per binding (images stored to, by compute shaders)
 
 struct Descriptors
 {
@@ -203,6 +253,7 @@ struct Descriptors
     var pool: vk::DescriptorPool;
     var sets: List<vk::DescriptorSet>;
     var count: uint32;
+    var kinds: List<vk::DescriptorType>;   // each binding's
 
     def drop()
     {
@@ -212,31 +263,60 @@ struct Descriptors
         if (!layout.isNull()) { vk::destroyDescriptorSetLayout(d, layout, null); }
     }
 
-    // Puts a texture's view (read in ShaderReadOnlyOptimal layout) and a sampler at `binding` of set `set`.
-    def write(set: int64, binding: uint32, view: vk::ImageView, sampler: const Sampler&)
+    // Puts a texture's view (read in ShaderReadOnlyOptimal layout, or `layout`) and a sampler at `binding` of set
+    // `set`.
+    def write(set: int64, binding: uint32, view: vk::ImageView, sampler: const Sampler&,
+              layout: vk::ImageLayout = vk::ImageLayout::ShaderReadOnlyOptimal)
     {
-        if (binding >= count) { process::fatal("flame::rhi", "a descriptor binding past the set's count"); }
-        var info = vk::DescriptorImageInfo{sampler.raw, view, vk::ImageLayout::ShaderReadOnlyOptimal};
+        if (binding >= count || kinds[binding] != vk::DescriptorType::CombinedImageSampler)
+        {
+            process::fatal("flame::rhi", "a sampled descriptor at a binding past the set's, or of another kind");
+        }
+        var info = vk::DescriptorImageInfo{sampler.raw, view, layout};
         var write = vk::WriteDescriptorSet{dstSet: sets[set], dstBinding: binding, descriptorCount: 1u,
                                            descriptorType: vk::DescriptorType::CombinedImageSampler, pImageInfo: &info};
+        vk::updateDescriptorSets(device.raw(), 1u, &write, 0u, null);
+    }
+
+    // Puts a view of an image that shaders load from and store to (in General layout) at `binding` of set `set`.
+    def writeStorage(set: int64, binding: uint32, view: vk::ImageView)
+    {
+        if (binding >= count || kinds[binding] != vk::DescriptorType::StorageImage)
+        {
+            process::fatal("flame::rhi", "a storage descriptor at a binding past the set's, or of another kind");
+        }
+        var info = vk::DescriptorImageInfo{vk::Sampler{}, view, vk::ImageLayout::General};
+        var write = vk::WriteDescriptorSet{dstSet: sets[set], dstBinding: binding, descriptorCount: 1u,
+                                           descriptorType: vk::DescriptorType::StorageImage, pImageInfo: &info};
         vk::updateDescriptorSets(device.raw(), 1u, &write, 0u, null);
     }
 }
 
 def descriptors(device: const vulkan::Device&, count: uint32, sets: uint32 = 1u) -> Result<Descriptors>
 {
+    return descriptorsOf(device, List<vk::DescriptorType>::filled(vk::DescriptorType::CombinedImageSampler, count as int64), sets);
+}
+
+// `sets` descriptor sets with a binding of each of `kinds` (CombinedImageSampler or StorageImage), in order.
+def descriptorsOf(device: const vulkan::Device&, kinds: const List<vk::DescriptorType>&, sets: uint32 = 1u) -> Result<Descriptors>
+{
+    let count = kinds.len() as uint32;
     var bindings: List<vk::DescriptorSetLayoutBinding>;
+    var sampled = 0u;
     for (var i = 0u; i < count; i++)
     {
-        bindings.append(vk::DescriptorSetLayoutBinding{binding: i, descriptorType: vk::DescriptorType::CombinedImageSampler,
+        bindings.append(vk::DescriptorSetLayoutBinding{binding: i, descriptorType: kinds[i as int64],
                                                        descriptorCount: 1u, stageFlags: vk::ShaderStageFlags::All});
+        if (kinds[i as int64] == vk::DescriptorType::CombinedImageSampler) { sampled++; }
     }
-    var out = Descriptors{device, count: count};
+    var out = Descriptors{device, count: count, kinds: kinds};
     let d = device.raw();
     var layoutInfo = vk::DescriptorSetLayoutCreateInfo{bindingCount: count, pBindings: bindings.address()};
     attempt vulkan::check(vk::createDescriptorSetLayout(d, &layoutInfo, null, &out.layout)) else "making a descriptor set layout";
-    var size = vk::DescriptorPoolSize{vk::DescriptorType::CombinedImageSampler, count * sets};
-    var poolInfo = vk::DescriptorPoolCreateInfo{maxSets: sets, poolSizeCount: 1u, pPoolSizes: &size};
+    var sizes: List<vk::DescriptorPoolSize>;
+    if (sampled > 0u) { sizes.append(vk::DescriptorPoolSize{vk::DescriptorType::CombinedImageSampler, sampled * sets}); }
+    if (count > sampled) { sizes.append(vk::DescriptorPoolSize{vk::DescriptorType::StorageImage, (count - sampled) * sets}); }
+    var poolInfo = vk::DescriptorPoolCreateInfo{maxSets: sets, poolSizeCount: sizes.len() as uint32, pPoolSizes: sizes.address()};
     attempt vulkan::check(vk::createDescriptorPool(d, &poolInfo, null, &out.pool)) else "making a descriptor pool";
     var layouts = List<vk::DescriptorSetLayout>::filled(out.layout, sets as int64);
     out.sets = List<vk::DescriptorSet>::filled(vk::DescriptorSet{}, sets as int64);
@@ -277,6 +357,7 @@ struct Pipeline
     var layout: vk::PipelineLayout;
     var stages: uint32 = vk::ShaderStageFlags::Vertex | vk::ShaderStageFlags::Fragment;
     var pushBytes: uint32;
+    var point: vk::PipelineBindPoint = vk::PipelineBindPoint::Graphics;   // Compute, for a compute pipeline
 
     def drop()
     {
@@ -353,7 +434,36 @@ def pipeline(device: const vulkan::Device&, desc: const PipelineDesc&) -> Result
     return out;
 }
 
-def bind(cmd: vulkan::CommandBuffer&, p: const Pipeline&) { vk::cmdBindPipeline(cmd.raw, vk::PipelineBindPoint::Graphics, p.raw); }
+// A compute pipeline running `shader`, with `pushBytes` of push constants and descriptor sets of `setLayouts`.
+def computePipeline(device: const vulkan::Device&, shader: vk::ShaderModule, pushBytes: uint32,
+                    setLayouts: const List<vk::DescriptorSetLayout>&) -> Result<Pipeline>
+{
+    var out = Pipeline{device, stages: vk::ShaderStageFlags::Compute, pushBytes: pushBytes, point: vk::PipelineBindPoint::Compute};
+    let d = device.raw();
+    var range = vk::PushConstantRange{stageFlags: out.stages, offset: 0u, size: pushBytes};
+    var layoutInfo = vk::PipelineLayoutCreateInfo{setLayoutCount: setLayouts.len() as uint32, pSetLayouts: setLayouts.address(),
+                                                  pushConstantRangeCount: pushBytes > 0u ? 1u : 0u, pPushConstantRanges: &range};
+    attempt vulkan::check(vk::createPipelineLayout(d, &layoutInfo, null, &out.layout)) else "making a pipeline layout";
+    let main = "main";
+    var info = vk::ComputePipelineCreateInfo{
+        stage: vk::PipelineShaderStageCreateInfo{stage: vk::ShaderStageFlags::Compute, module: shader, pName: main.cstr()},
+        layout: out.layout};
+    attempt vulkan::check(vk::createComputePipelines(d, vk::PipelineCache{}, 1u, &info, null, &out.raw))
+        else "making a compute pipeline";
+    return out;
+}
+
+// Everything compute shaders (and anything else) wrote before it, seen by everything after it.
+def computeBarrier(cmd: vulkan::CommandBuffer&)
+{
+    var barrier = vk::MemoryBarrier2{srcStageMask: vk::PipelineStageFlags2::AllCommands, srcAccessMask: vk::AccessFlags2::MemoryWrite,
+                                     dstStageMask: vk::PipelineStageFlags2::AllCommands,
+                                     dstAccessMask: vk::AccessFlags2::MemoryRead | vk::AccessFlags2::MemoryWrite};
+    var info = vk::DependencyInfo{memoryBarrierCount: 1u, pMemoryBarriers: &barrier};
+    vk::cmdPipelineBarrier2(cmd.raw, &info);
+}
+
+def bind(cmd: vulkan::CommandBuffer&, p: const Pipeline&) { vk::cmdBindPipeline(cmd.raw, p.point, p.raw); }
 
 def push<T>(cmd: vulkan::CommandBuffer&, p: const Pipeline&, value: T)
 {
@@ -364,13 +474,13 @@ def push<T>(cmd: vulkan::CommandBuffer&, p: const Pipeline&, value: T)
 def bindSet(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, index: uint32 = 0u)
 {
     var s = set;
-    vk::cmdBindDescriptorSets(cmd.raw, vk::PipelineBindPoint::Graphics, p.layout, index, 1u, &s, 0u, null);
+    vk::cmdBindDescriptorSets(cmd.raw, p.point, p.layout, index, 1u, &s, 0u, null);
 }
 
 // Binds `sets` as sets 0, 1, 2 and on.
 def bindSets(cmd: vulkan::CommandBuffer&, p: const Pipeline&, sets: const List<vk::DescriptorSet>&)
 {
-    vk::cmdBindDescriptorSets(cmd.raw, vk::PipelineBindPoint::Graphics, p.layout, 0u, sets.len() as uint32, sets.address(), 0u, null);
+    vk::cmdBindDescriptorSets(cmd.raw, p.point, p.layout, 0u, sets.len() as uint32, sets.address(), 0u, null);
 }
 
 // ---- rendering into targets

@@ -11,7 +11,7 @@ The helmet dissolving, in Flame:
 
 [`NightSummit/`](NightSummit) rewrites Flame's main parts in [NightSummit](https://github.com/Sup3rlum/ProjectNightSummit),
 on Vulkan 1.3: the math, the asset formats, the ECS scene, skeletal animation and the deferred PBR renderer. It
-reads Flame's own levels and models, and glTF, and its showcase has five scenes. [Its README](NightSummit/README.md)
+reads Flame's own levels and models, and glTF, and its showcase has seven scenes. [Its README](NightSummit/README.md)
 says how to build and run it. Everything below is rendered by it, with `./showcase --png`; the pairs are rendered
 with and without one feature (`--off`).
 
@@ -36,7 +36,11 @@ with and without one feature (`--off`).
 </tr>
 <tr>
 <td><img src="NightSummit/docs/dusk.jpg" width="440"><br><sub>The castle's courtyard at dusk: two cars in flake paint, and Flame's characters</sub></td>
-<td><img src="NightSummit/docs/atrium.jpg" width="440"><br><sub><b>Sponza</b>, Flame's own showcase scene</sub></td>
+<td><img src="NightSummit/docs/atrium.jpg" width="440"><br><sub><b>Sponza</b>, Flame's own showcase scene, in pale stone with global illumination</sub></td>
+</tr>
+<tr>
+<td><img src="NightSummit/docs/hall.jpg" width="440"><br><sub><b>The gallery</b>: the afternoon sun across a marble hall, bounced round it by global illumination</sub></td>
+<td><img src="NightSummit/docs/colors.jpg" width="440"><br><sub>The gallery's color room at night: a Cornell box and neon tubes, their light bounced too</sub></td>
 </tr>
 </table>
 
@@ -49,7 +53,7 @@ with and without one feature (`--off`).
 <td><img src="NightSummit/docs/gallery/shadows-off.jpg" width="440"></td>
 <td><img src="NightSummit/docs/gallery/shadows-on.jpg" width="440"></td>
 </tr>
-<tr><td colspan="2"><b>Ambient occlusion.</b> SSAO from depth and normals, blurred, in place of HBAO+: corners and contacts darken.</td></tr>
+<tr><td colspan="2"><b>Ambient occlusion.</b> SSAO from depth and normals, blurred, in place of HBAO+: corners and contacts darken. (This pair is Sponza without global illumination, which finds most of this occlusion by itself.)</td></tr>
 <tr>
 <td><img src="NightSummit/docs/gallery/occlusion-off.jpg" width="440"></td>
 <td><img src="NightSummit/docs/gallery/occlusion-on.jpg" width="440"></td>
@@ -63,6 +67,16 @@ with and without one feature (`--off`).
 <tr>
 <td><img src="NightSummit/docs/gallery/puddles-off.jpg" width="440"></td>
 <td><img src="NightSummit/docs/gallery/puddles-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Environment maps.</b> An HDR panorama is the sky, and the ambient light and the reflections for every roughness come from it, as in Flame; the sun stands where the photograph's does. The castle and the helmet have Poly Haven's skies, and the other scenes a computed one that moves with the time of day. This pair is the helmet with the computed sky (<code>--hour 13</code>) and with its park.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/environment-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/environment-on.jpg" width="440"></td>
+</tr>
+<tr><td colspan="2"><b>Global illumination.</b> Sponza is lit by the sun's light bouncing round it. A grid of probes traces rays through a distance field of the scene, and each surface takes its ambient light from the probes round it that can see it. This is dynamic diffuse global illumination (Majercik et al. 2019), with the rays marched in compute shaders instead of traced by ray tracing hardware. Flame lit everything by the open sky, however deep in the arcades it was. The camera adapts as eyes do, between the sunlit atrium and its arcades.</td></tr>
+<tr>
+<td><img src="NightSummit/docs/gallery/gi-off.jpg" width="440"></td>
+<td><img src="NightSummit/docs/gallery/gi-on.jpg" width="440"></td>
 </tr>
 <tr><td colspan="2"><b>Parallax occlusion mapping.</b> Materials with relief march their height maps along the view ray: the courtyard's cobbles and the pattern blocks.</td></tr>
 <tr>
@@ -83,7 +97,7 @@ with and without one feature (`--off`).
 
 ### Time of day
 
-The sun moves and colors the sky through dusk into night (hold T and G in the showcase).
+The sun moves and colors the computed sky through dusk into night (hold T and G in the showcase).
 
 <table>
 <tr>
@@ -101,6 +115,15 @@ The sun moves and colors the sky through dusk into night (hold T and G in the sh
 <td><img src="NightSummit/docs/gallery/characters-seoul.jpg" width="440"><br><sub>Rigged glTF characters walking routes, at the pace that keeps their feet planted</sub></td>
 </tr>
 </table>
+
+### Dissolve
+
+The dissolve from the gif at the top, ported (`./showcase --scene helmet`). A Perlin noise map, read at the mesh's
+texture coordinates, decides which fragments are discarded as a threshold swings from 0 to 1 and back. The band just
+above the cut is burnt and glows light blue, with the halo Flame got by blurring its emission, and the shadow is cut away
+with the model. The original's textures for the helmet aren't in the repository, so here it is polished gold.
+
+<img src="NightSummit/docs/dissolve.gif" width="900">
 
 ## Features
 

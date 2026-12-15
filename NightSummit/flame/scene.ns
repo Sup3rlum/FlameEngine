@@ -24,6 +24,34 @@ struct Model
     var material: int64;
     var castsShadows: bool = true;
     var reach: float32;                   // how far off it's drawn, at most (0: however far): small things
+    var dissolve: int64 = -1L;            // which of the scene's dissolves cuts it away (Scene.dissolves; -1: none)
+}
+
+// Flame's Dissolve shader (the Showcase's RenderModel): a model cut away where a noise map is below a threshold that
+// swings from nothing to everything and back, as sin(time) does, with the band just above the cut burnt and glowing,
+// so that it crackles away in blue and comes back. The noise is in a material's detail map (red: flame::materials'
+// dissolveNoise), read at the mesh's own uvs, `scale` times over; the renderer draws what dissolves with the cut out
+// materials, and its shadow goes with it.
+struct Dissolve
+{
+    var noise: int64;                             // the material whose detail map holds the noise
+    var speed: float32 = 1.0f;                    // how fast the threshold swings (radians a second; Flame's 1)
+    var phase: float32;
+    var edge: float32 = 0.07f;                    // how far above the cut the band glows, in the noise's units
+                                                  // (Flame's 0.03, but its band was flat, this one fades out)
+    var color: Vec3 = Vec3{0.08f, 0.3f, 1.0f};    // the glow's color (linear: a light blue, once the filmic curve
+                                                  // has whitened it, palest at the cut and deeper as it fades)
+    var glow: float32 = 1.5f;                     // and how bright it is at the cut
+    var scale: float32 = 1.0f;
+    var amount: float32;                          // now: cut away below this, from -edge (all there) to 1 (all gone)
+
+    // Where the threshold is `time` seconds in: the swing spread over -edge to 1, so the model is whole, without a
+    // glowing speck, at one end, and gone at the other.
+    def at(time: float32) -> float32
+    {
+        let s = sinf(time * speed + phase) * 0.5f + 0.5f;
+        return s * (1.0f + edge) - edge;
+    }
 }
 
 // A skinned model: its mesh's skeleton, posed by one of the scene's animators.
@@ -201,7 +229,18 @@ struct Environment
     var fogEnd: float32 = 240.0f;
     var fogThickness: float32 = 0.33f;
     var exposure: float32 = 1.0f;
+    var autoExposure: float32;  // how bright the camera makes the middle of the view, adapting as eyes do (0: it
+                                // doesn't, and `exposure` is fixed; else the exposure moves between a quarter of
+                                // `exposure` and 16 times it). Where global illumination lights a scene, an arcade
+                                // gets a small part of the light on a sunlit floor, and no one exposure shows both.
+    var bounceLamps: bool;      // whether global illumination bounces the lamps', spot lights' and glowing rectangles'
+                                // light too, not just the sun's and the sky's: for lights that stay put (the probes
+                                // take a second or so to follow one that moves)
     var bloom: float32;         // how much bright light spreads round itself (0: none; 0.05 is a lot)
+    var glow: float32;          // how much emission glows round itself, a few pixels off (0: none; 1: as Flame's did)
+    var map: float32;           // how bright the environment map is (Renderer::setEnvironment), which lights and is
+                                // the sky in place of the colors above (0: none; scenes::common's useEnvironment)
+    var mapTurn: float32;       // how far it's turned right round y (radians)
 }
 
 // The time of day, for Scene::setDaylight: the sun rises in the east at 6, stands `peak` radians high in the south at
@@ -216,14 +255,27 @@ def sunPosition(d: Daylight) -> Vec3
     return Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, d.bearing).rotate(toward);
 }
 
+// The daylight whose sun is toward `toward` (of length 1): noon, the sun as high as that, the compass turned until it
+// is that way round (for an environment map's sun: scenes::common's useEnvironment).
+def daylightToward(toward: Vec3) -> Daylight
+{
+    // at noon the sun is to the south, (0, sin peak, -cos peak); turning that right by the bearing b takes it to
+    // (-cos peak sin b, sin peak, -cos peak cos b)
+    let peak = asinf(toward.y);
+    let flat = sqrtf(toward.x * toward.x + toward.z * toward.z);
+    return Daylight{12.0f, peak, flat < 1e-6f ? 0.0f : atan2f(-toward.x, -toward.z)};
+}
+
 struct Scene
 {
     var world: World;
     var animators: List<Animator>;
     var routes: List<Route>;
+    var dissolves: List<Dissolve>;
     var environment: Environment;
     var time: float32;
     var daylight: Daylight;     // as setDaylight last set it
+    var ownDaylight: Daylight;  // the daylight it had before an environment map's sun took over (enterMap)
 
     def addAnimator(animator: Animator) -> int64
     {
@@ -235,6 +287,13 @@ struct Scene
     {
         routes.append(route);
         return routes.len() - 1L;
+    }
+
+    def addDissolve(d: Dissolve) -> int64
+    {
+        dissolves.append(d);
+        dissolves[-1].amount = d.at(time);
+        return dissolves.len() - 1L;
     }
 
     // Walkers go on round their routes. Each slows for whoever is close ahead of it, within a shoulder's width of its
@@ -298,6 +357,7 @@ struct Scene
         }
         walk(dt);
         for (i in Range(animators.len())) { animators[i].step(dt); }
+        for (i in Range(dissolves.len())) { dissolves[i].amount = dissolves[i].at(time); }
     }
 
     // Puts the sun (the first directional light) where the time of day has it, and colors it and the sky to match:
@@ -328,6 +388,29 @@ struct Scene
         environment.skyBrightness = environment.skyBrightness * (1.0f - 0.85f * night);
     }
 
+    // Lit by an environment map (which Renderer::setEnvironment holds), `brightness` bright and turned `turn` radians
+    // right round y; the sun moves to where it is in the map (`sun`, a direction in it), if it has one. The daylight
+    // the scene had is kept for leaveMap.
+    def enterMap(brightness: float32, turn: float32, sun: Optional<Vec3>)
+    {
+        ownDaylight = daylight;
+        environment.map = brightness;
+        environment.mapTurn = turn;
+        match sun
+        {
+            Some(toward) => setDaylight(daylightToward(Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, turn).rotate(toward))),
+            None => {}
+        }
+    }
+
+    // Back to the time of day from an environment map: the computed sky again, and the daylight the scene had before.
+    def leaveMap()
+    {
+        if (environment.map <= 0.0f) { return; }
+        environment.map = 0.0f;
+        setDaylight(ownDaylight);
+    }
+
     // The camera to render from: the first entity with one (Flame's Elements["GameCamera"]).
     def camera() -> Optional<(Transform, Camera)>
     {
@@ -342,6 +425,33 @@ def lookDirection(yaw: float32, pitch: float32) -> Quat
     return Quat::axisAngle(Vec3{0.0f, 1.0f, 0.0f}, yaw) * Quat::axisAngle(Vec3{1.0f, 0.0f, 0.0f}, -pitch);
 }
 
+test "the daylight toward a direction has its sun that way"
+{
+    for (d in [Vec3{0.42f, 0.7f, 0.57f}, Vec3{-0.3f, 0.2f, -0.93f}, Vec3{0.9f, 0.43f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f}])
+    {
+        let toward = normalize(d);
+        expect(dot(sunPosition(daylightToward(toward)), toward) > 0.9999f);
+    }
+}
+
+test "an environment map's sun takes the time of day's place until the scene leaves the map"
+{
+    var scene: Scene;
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    scene.setDaylight(Daylight{13.5f, 1.2f, 0.3f});
+    // the map's sun is toward +z in it; turned a quarter round, toward +x
+    scene.enterMap(2.0f, PI / 2.0f, normalize(Vec3{0.0f, 1.0f, 1.0f}));
+    expect(scene.environment.map == 2.0f);
+    for (e in scene.world: has[DirectionalLight]) { expect(nearv(-e.direction, normalize(Vec3{1.0f, 1.0f, 0.0f}))); }
+    scene.leaveMap();
+    expect(scene.environment.map == 0.0f);
+    expect(scene.daylight.hour == 13.5f && scene.daylight.peak == 1.2f && scene.daylight.bearing == 0.3f);
+    for (e in scene.world: has[DirectionalLight]) { expect(nearv(-e.direction, sunPosition(Daylight{13.5f, 1.2f, 0.3f}))); }
+    // a map without a sun leaves it where it was
+    scene.enterMap(1.0f, 0.0f, null);
+    expect(scene.daylight.hour == 13.5f);
+}
+
 test "a spinning prop turns, and an orbiting lamp moves round its center"
 {
     var scene: Scene;
@@ -350,6 +460,25 @@ test "a spinning prop turns, and an orbiting lamp moves round its center"
     scene.update(0.5f);
     for (e in scene.world: has[Transform, Spin]) { expect(nearv(e.forward(), Vec3{sinf(0.5f), 0.0f, cosf(0.5f)})); }
     for (e in scene.world: has[Transform, Orbit]) { expect(near(length(Vec3{e.position.x, 0.0f, e.position.z}), 2.0f)); }
+}
+
+test "a dissolve's threshold swings from all there to all gone and back, as sin(time) does"
+{
+    var scene: Scene;
+    let d = scene.addDissolve(Dissolve{noise: 0L});
+    let edge = scene.dissolves[d].edge;
+    expect(near(scene.dissolves[d].amount, 0.5f * (1.0f + edge) - edge));
+    var lo = 100.0f;
+    var hi = -100.0f;
+    for (i in Range(380L))
+    {
+        scene.update(1.0f / 60.0f);
+        lo = minf(lo, scene.dissolves[d].amount);
+        hi = maxf(hi, scene.dissolves[d].amount);
+    }
+    // (6.3 seconds: a whole swing)
+    expect(absf(lo + edge) < 1e-3f && absf(hi - 1.0f) < 1e-3f);
+    expect(near(scene.dissolves[d].amount, Dissolve{}.at(scene.time)));
 }
 
 test "a torch flickers round its base intensity"

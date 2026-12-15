@@ -1,0 +1,437 @@
+// scenes::gallery - an art gallery, built here, for light and what it falls on. Three rooms in a row: in the middle the
+// sun hall, its tall south windows letting the afternoon sun across a polished marble floor, under a beamed ceiling,
+// with a deep red wall of paintings, a plinth of twelve spheres each of another material (gold, copper, chrome, brushed
+// aluminium, iron, car paint, porcelain, lacquer, jade, marble, walnut, terracotta), blocks of stone, brick, cobbles
+// and boards in relief, and the helmet (dissolving). To the east the studio: the car turning under softboxes, warm on
+// one side and cool on the other, on a black floor that mirrors them. To the west the color room: a box open on one
+// side, red on the left and green on the right, lit from a panel in its ceiling, and a wall of colored tubes over a
+// black pool. Outside the windows, a walled courtyard with a lawn and a reflecting pool. Global illumination bounces
+// the sun's light and the sky's round all of it, and the lamps', the spot lights' and the panels'
+// (Environment.bounceLamps): by day the sun patches on the floor light the hall, and after dark (--hour 21, or T) the
+// gallery's own lights do.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import flame::math;
+import flame::content;
+import flame::animation;
+import flame::scene;
+import flame::materials;
+import flame::renderer;
+import scenes::common;
+
+// The building, in meters: three rooms between x -25 and 25 and z -7 (south) and 7, walls 0.4 thick, 7.5 high.
+const HIGH = 7.5f;          // the ceiling
+const WEST = -10.0f;        // the wall between the color room and the hall (its middle)
+const EAST = 12.0f;         // and between the hall and the studio
+const INSIDE = 6.6f;        // the inner faces of the south and north walls (z = -6.6 and 6.6)
+
+def galleryViews() -> List<View>
+{
+    return [View{Vec3{-8.8f, 2.2f, -4.6f}, radians(64.0f), radians(-4.0f)},       // the sun hall, from the west
+            View{Vec3{-5.7f, 1.45f, -0.9f}, radians(22.0f), radians(-10.0f)},       // the metal spheres
+            View{Vec3{13.4f, 1.5f, -2.4f}, radians(75.0f), radians(-6.0f)},         // the studio
+            View{Vec3{-11.6f, 1.9f, -4.8f}, radians(-62.0f), radians(-3.0f)},       // the color room
+            View{Vec3{6.0f, 1.8f, -17.0f}, radians(-28.0f), radians(1.0f)},         // the courtyard
+            View{Vec3{1.0f, 1.8f, -2.0f}, radians(0.0f), radians(2.0f)}];           // the red wall's paintings
+}
+
+// A box from `lo` to `hi` (axis-aligned): all six faces, textured by where they are.
+def addBox(mesh: MeshData&, lo: Vec3, hi: Vec3, tile: float32)
+{
+    addSlab(mesh, lo, hi, tile);
+    let size = hi - lo;
+    addFace(mesh, lo, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 1.0f}, size.x, size.z, tile);     // bottom
+}
+
+// The building's boxes, merged into one mesh a material, each mesh a prop: static, so in global illumination's field.
+struct Parts
+{
+    var materials: List<int64>;
+    var meshes: List<MeshData>;
+
+    def box(material: int64, lo: Vec3, hi: Vec3, tile: float32 = 3.0f)
+    {
+        var k = materials.indexOf(material).valueOr(-1L);
+        if (k < 0L)
+        {
+            materials.append(material);
+            meshes.append(MeshData{});
+            k = materials.len() - 1L;
+        }
+        addBox(meshes[k], lo, hi, tile);
+    }
+
+    def spawn(scene: Scene&, r: Renderer&) -> Result<void>
+    {
+        for (i in Range(materials.len()))
+        {
+            let mesh = attempt r.addMesh(meshes[i]);
+            scene.world.spawn(Prop{Name{f"gallery {i}"}, Transform{}, Model{mesh, materials[i]}});
+        }
+        return;
+    }
+}
+
+// What the gallery is made of.
+struct Stuff
+{
+    var plaster: int64;         // the walls and ceilings, white
+    var red: int64;             // the sun hall's north wall
+    var marble: int64;          // the sun hall's floor
+    var dark: int64;            // black stone: plinths and pedestals, the pools' rims
+    var bronze: int64;          // the window frames
+    var studioWall: int64;
+    var studioFloor: int64;
+    var concrete: int64;        // the color room's floor
+    var sandstone: int64;       // the courtyard's walls, the pool's rim
+    var paving: int64;
+    var grass: int64;
+    var water: int64;
+    var black: int64;           // light fittings
+}
+
+def stuffOf(r: Renderer&, lib: Library&) -> Result<Stuff>
+{
+    var s: Stuff;
+    s.plaster = attempt lib.material(r, "white plaster", Surface{pattern: Pattern::Stucco, color: srgb(238, 235, 228), roughness: 0.92f,
+                                                                 bump: 0.8f, seed: 3L});
+    s.red = attempt lib.material(r, "pompeian red", Surface{pattern: Pattern::Stucco, color: srgb(150, 34, 28), roughness: 0.9f, bump: 0.8f,
+                                                                seed: 4L});
+    s.marble = attempt lib.material(r, "floor marble", Surface{pattern: Pattern::Marble, color: srgb(228, 224, 216), accent: srgb(140, 140, 150),
+                                                               roughness: 0.14f, repeat: 2L, seed: 31L}, 512L);
+    s.dark = attempt lib.material(r, "black granite", Surface{pattern: Pattern::Marble, color: srgb(22, 22, 26), accent: srgb(58, 56, 56),
+                                                              roughness: 0.12f, seed: 7L});
+    s.bronze = attempt lib.material(r, "bronze", Surface{pattern: Pattern::Brushed, color: srgb(96, 72, 52), roughness: 0.45f, metallic: 1.0f});
+    s.studioWall = attempt lib.material(r, "studio grey", Surface{pattern: Pattern::Stucco, color: srgb(128, 128, 132), roughness: 0.95f,
+                                                                  bump: 0.25f, seed: 8L});
+    s.studioFloor = attempt lib.material(r, "black epoxy", Surface{color: srgb(20, 20, 22), roughness: 0.1f});
+    s.concrete = attempt lib.material(r, "polished concrete", Surface{color: srgb(118, 116, 112), roughness: 0.38f});
+    s.sandstone = attempt lib.material(r, "sandstone", Surface{pattern: Pattern::Ashlar, color: srgb(204, 182, 148), accent: srgb(150, 138, 120),
+                                                               roughness: 0.88f, parallax: 0.025f, repeat: 6L, seed: 5L});
+    s.paving = attempt lib.material(r, "paving", Surface{pattern: Pattern::Tiles, color: srgb(196, 190, 178), accent: srgb(170, 164, 152),
+                                                         roughness: 0.7f, parallax: 0.01f, repeat: 4L, seed: 91L});
+    s.grass = attempt lib.material(r, "lawn", Surface{pattern: Pattern::Grass, color: srgb(60, 92, 34), accent: srgb(100, 126, 48),
+                                                      roughness: 0.95f, seed: 11L});
+    s.water = attempt lib.material(r, "still water", Surface{pattern: Pattern::Water, color: srgb(10, 14, 18), roughness: 0.03f, bump: 1.2f,
+                                                             seed: 3L, flow: 0.008f}, 512L);
+    s.black = attempt lib.material(r, "black metal", Surface{color: srgb(24, 24, 26), roughness: 0.4f, metallic: 1.0f});
+    return s;
+}
+
+// ---- the building
+
+// The shell: the floors, the roof, the outer walls (the sun hall's south wall with its four windows), the walls
+// between the rooms with their doorways, the hall's beams, and the courtyard.
+def addShell(parts: Parts&, s: const Stuff&)
+{
+    // floors (their tops at 0) and the roof
+    parts.box(s.concrete, Vec3{-25.0f, -0.3f, -7.0f}, Vec3{WEST, 0.0f, 7.0f}, 4.0f);
+    parts.box(s.marble, Vec3{WEST, -0.3f, -7.0f}, Vec3{EAST, 0.0f, 7.0f}, 2.4f);
+    parts.box(s.studioFloor, Vec3{EAST, -0.3f, -7.0f}, Vec3{25.0f, 0.0f, 7.0f}, 4.0f);
+    parts.box(s.plaster, Vec3{-25.0f, HIGH, -7.0f}, Vec3{25.0f, HIGH + 0.4f, 7.0f});
+    // the west and east ends, and the north and south walls of the side rooms
+    parts.box(s.plaster, Vec3{-25.0f, 0.0f, -7.0f}, Vec3{-24.6f, HIGH, 7.0f});
+    parts.box(s.studioWall, Vec3{24.6f, 0.0f, -7.0f}, Vec3{25.0f, HIGH, 7.0f});
+    for (side in [-1.0f, 1.0f])
+    {
+        let lo = side < 0.0f ? -7.0f : INSIDE;
+        parts.box(s.plaster, Vec3{-24.6f, 0.0f, lo}, Vec3{WEST - 0.2f, HIGH, lo + 0.4f});
+        parts.box(s.studioWall, Vec3{EAST + 0.2f, 0.0f, lo}, Vec3{24.6f, HIGH, lo + 0.4f});
+    }
+    // the sun hall's north wall, painted red inside
+    parts.box(s.plaster, Vec3{WEST - 0.2f, 0.0f, INSIDE}, Vec3{EAST + 0.2f, HIGH, 7.0f});
+    parts.box(s.red, Vec3{WEST + 0.2f, 0.0f, INSIDE - 0.04f}, Vec3{EAST - 0.2f, HIGH - 0.7f, INSIDE});
+    // its south wall: four windows, 3 wide and from 0.9 to 6.3 high, each with a mullion, two transoms and a sill
+    let windows = [-6.4f, -1.5f, 3.5f, 8.4f];
+    var x = WEST - 0.2f;
+    for (c in windows)
+    {
+        parts.box(s.plaster, Vec3{x, 0.0f, -7.0f}, Vec3{c - 1.5f, HIGH, -INSIDE});
+        parts.box(s.plaster, Vec3{c - 1.5f, 0.0f, -7.0f}, Vec3{c + 1.5f, 0.9f, -INSIDE});
+        parts.box(s.plaster, Vec3{c - 1.5f, 6.3f, -7.0f}, Vec3{c + 1.5f, HIGH, -INSIDE});
+        parts.box(s.bronze, Vec3{c - 0.05f, 0.9f, -6.9f}, Vec3{c + 0.05f, 6.3f, -6.75f});
+        for (y in [2.7f, 4.5f]) { parts.box(s.bronze, Vec3{c - 1.5f, y - 0.05f, -6.9f}, Vec3{c + 1.5f, y + 0.05f, -6.75f}); }
+        parts.box(s.marble, Vec3{c - 1.6f, 0.84f, -INSIDE}, Vec3{c + 1.6f, 0.9f, -INSIDE + 0.25f}, 2.4f);
+        x = c + 1.5f;
+    }
+    parts.box(s.plaster, Vec3{x, 0.0f, -7.0f}, Vec3{EAST + 0.2f, HIGH, -INSIDE});
+    // the walls between the rooms, each with a doorway 2.8 wide and 3.6 high in the middle (the studio's side grey)
+    for (wall in [WEST, EAST])
+    {
+        for (z in [(-INSIDE, -1.4f), (1.4f, INSIDE)])
+        {
+            parts.box(s.plaster, Vec3{wall - 0.2f, 0.0f, z.0}, Vec3{wall + (wall == EAST ? 0.0f : 0.2f), HIGH, z.1});
+        }
+        parts.box(s.plaster, Vec3{wall - 0.2f, 3.6f, -1.4f}, Vec3{wall + (wall == EAST ? 0.0f : 0.2f), HIGH, 1.4f});
+    }
+    for (z in [(-INSIDE, -1.4f), (1.4f, INSIDE)]) { parts.box(s.studioWall, Vec3{EAST, 0.0f, z.0}, Vec3{EAST + 0.2f, HIGH, z.1}); }
+    parts.box(s.studioWall, Vec3{EAST, 3.6f, -1.4f}, Vec3{EAST + 0.2f, HIGH, 1.4f});
+    // the sun hall's beams, across it under the ceiling
+    for (k in Range(9L))
+    {
+        let bx = WEST + 1.4f + k as float32 * 2.4f;
+        parts.box(s.plaster, Vec3{bx - 0.18f, HIGH - 0.7f, -INSIDE}, Vec3{bx + 0.18f, HIGH, INSIDE});
+    }
+
+    // the courtyard, south of the hall: a terrace along the building, a lawn, a pool, and walls round it
+    parts.box(s.paving, Vec3{WEST - 0.4f, -0.3f, -9.0f}, Vec3{EAST + 0.4f, 0.0f, -7.0f}, 2.0f);
+    parts.box(s.grass, Vec3{WEST - 0.4f, -0.4f, -19.0f}, Vec3{EAST + 0.4f, -0.1f, -9.0f}, 4.0f);
+    parts.box(s.sandstone, Vec3{WEST - 0.4f, -0.4f, -19.4f}, Vec3{EAST + 0.4f, 3.0f, -19.0f}, 4.0f);
+    for (wx in [WEST - 0.4f, EAST])
+    {
+        parts.box(s.sandstone, Vec3{wx, -0.4f, -19.0f}, Vec3{wx + 0.4f, 3.0f, -7.0f}, 4.0f);
+    }
+    // the pool: a rim, still water, and a dark floor under it
+    let (lo, hi) = (Vec3{-4.0f, 0.0f, -15.6f}, Vec3{6.0f, 0.0f, -10.4f});
+    parts.box(s.sandstone, Vec3{lo.x, -0.4f, lo.z}, Vec3{hi.x, 0.25f, lo.z + 0.4f}, 2.0f);
+    parts.box(s.sandstone, Vec3{lo.x, -0.4f, hi.z - 0.4f}, Vec3{hi.x, 0.25f, hi.z}, 2.0f);
+    parts.box(s.sandstone, Vec3{lo.x, -0.4f, lo.z + 0.4f}, Vec3{lo.x + 0.4f, 0.25f, hi.z - 0.4f}, 2.0f);
+    parts.box(s.sandstone, Vec3{hi.x - 0.4f, -0.4f, lo.z + 0.4f}, Vec3{hi.x, 0.25f, hi.z - 0.4f}, 2.0f);
+    parts.box(s.dark, Vec3{lo.x + 0.4f, -0.4f, lo.z + 0.4f}, Vec3{hi.x - 0.4f, -0.3f, hi.z - 0.4f}, 2.0f);
+    parts.box(s.water, Vec3{lo.x + 0.4f, 0.05f, lo.z + 0.4f}, Vec3{hi.x - 0.4f, 0.1f, hi.z - 0.4f}, 6.0f);
+}
+
+// A glowing rectangle and the light it gives: centered at `c`, facing `facing` (or both ways, `twoSided`), `height`
+// along `up` and `width` across; and a panel of `material` behind it, `depth` thick (none if 0).
+def addPanel(scene: Scene&, parts: Parts&, material: int64, c: Vec3, facing: Vec3, up: Vec3, width: float32, height: float32,
+             color: Vec3, intensity: float32, range: float32, depth: float32 = 0.06f, twoSided: bool = false)
+{
+    let forward = normalize(facing);
+    var t = Transform{c, lookDirection(atan2f(forward.x, forward.z), asinf(clampf(forward.y, -1.0f, 1.0f)))};
+    // turned about its normal, to put its up along `up`
+    let u = t.up();
+    let want = normalize(up - forward * dot(up, forward));
+    t.orientation = Quat::axisAngle(forward, atan2f(dot(cross(u, want), forward), dot(u, want))) * t.orientation;
+    scene.world.spawn(Panel{Name{"panel"}, t, AreaLight{color, intensity, width, height, range, twoSided}});
+    if (depth <= 0.0f) { return; }
+    // (the panel's box, axis-aligned: its corners from the rectangle's, pushed back by `depth`)
+    let right = normalize(cross(up, forward)) * (width * 0.5f);
+    let along = normalize(up) * (height * 0.5f);
+    var lo = c;
+    var hi = c;
+    for (a in [-1.0f, 1.0f])
+    {
+        for (b in [-1.0f, 1.0f])
+        {
+            for (d in [0.0f, 1.0f])
+            {
+                let p = c + right * a + along * b - forward * (depth * d);
+                lo = Vec3{minf(lo.x, p.x), minf(lo.y, p.y), minf(lo.z, p.z)};
+                hi = Vec3{maxf(hi.x, p.x), maxf(hi.y, p.y), maxf(hi.z, p.z)};
+            }
+        }
+    }
+    parts.box(material, lo, hi, 2.0f);
+}
+
+// A material that glows all over in `color` (sRGB), `emission` bright.
+def glowing(r: Renderer&, lib: Library&, name: const String&, color: Vec3, emission: float32) -> Result<int64>
+{
+    return lib.material(r, name, Surface{color: color, glow: color, emission: emission, roughness: 0.4f}, 4L);
+}
+
+// ---- the sun hall
+
+// The twelve materials of the plinth's spheres, west to east.
+def sphereSurfaces() -> List<Surface>
+{
+    return [Surface{color: srgb(255, 200, 96), roughness: 0.08f, metallic: 1.0f},                       // gold
+            Surface{color: srgb(242, 160, 122), roughness: 0.32f, metallic: 1.0f},                      // copper
+            Surface{color: srgb(244, 244, 246), roughness: 0.03f, metallic: 1.0f},                      // chrome
+            Surface{pattern: Pattern::Brushed, color: srgb(222, 224, 228), roughness: 0.3f, metallic: 1.0f, seed: 41L},
+            Surface{color: srgb(116, 112, 108), roughness: 0.72f, metallic: 1.0f},                      // iron
+            Surface{pattern: Pattern::Flakes, color: srgb(150, 8, 14), roughness: 0.14f, seed: 47L},    // car paint
+            Surface{color: srgb(240, 238, 232), roughness: 0.07f},                                      // porcelain
+            Surface{color: srgb(16, 16, 18), roughness: 0.04f},                                         // lacquer
+            Surface{color: srgb(36, 150, 112), roughness: 0.18f},                                       // jade
+            Surface{pattern: Pattern::Marble, color: srgb(236, 232, 226), accent: srgb(96, 96, 104), roughness: 0.1f, seed: 31L},
+            Surface{pattern: Pattern::Wood, color: srgb(120, 76, 44), accent: srgb(72, 42, 22), roughness: 0.45f, seed: 71L},
+            Surface{color: srgb(186, 92, 58), roughness: 0.95f}];                                       // terracotta
+}
+
+def addHall(scene: Scene&, r: Renderer&, lib: Library&, parts: Parts&, s: const Stuff&) -> Result<void>
+{
+    // the plinth of spheres, along the middle of the hall where the afternoon sun reaches
+    parts.box(s.dark, Vec3{-7.2f, 0.0f, 0.5f}, Vec3{7.2f, 0.9f, 1.7f}, 2.0f);
+    for (k, surface in enumerate(sphereSurfaces()))
+    {
+        let m = attempt lib.material(r, f"sphere {k}", surface);
+        attempt addProp(scene, r, lib, "uvSphere", m, scaled(Vec3{-6.33f + k as float32 * 1.15f, 1.28f, 1.1f}, 0.0f, 0.38f));
+    }
+    // four blocks in relief (parallax occlusion mapping) on a low stand: cut stone, brick, cobbles and boards
+    let reliefs = [
+        Surface{pattern: Pattern::Ashlar, color: srgb(204, 176, 136), accent: srgb(150, 138, 120), roughness: 0.88f, parallax: 0.06f,
+                repeat: 4L, seed: 5L},
+        Surface{pattern: Pattern::Bricks, color: srgb(150, 64, 42), accent: srgb(190, 184, 170), roughness: 0.85f, parallax: 0.05f,
+                repeat: 8L, seed: 3L},
+        Surface{pattern: Pattern::Cobbles, color: srgb(132, 124, 114), accent: srgb(72, 66, 60), roughness: 0.8f, parallax: 0.08f,
+                bump: 4.0f, repeat: 5L, seed: 17L},
+        Surface{pattern: Pattern::Planks, color: srgb(168, 116, 70), accent: srgb(104, 64, 34), roughness: 0.6f, parallax: 0.02f,
+                repeat: 6L, seed: 23L}];
+    parts.box(s.dark, Vec3{-7.6f, 0.0f, -4.6f}, Vec3{-4.4f, 0.3f, -2.4f}, 2.0f);
+    for (k, surface in enumerate(reliefs))
+    {
+        let m = attempt lib.material(r, f"relief {k}", surface);
+        let at = Vec3{-6.0f + ((k % 2L) as float32 - 0.5f) * 1.5f, 0.3f + 0.6f, -3.5f + ((k / 2L) as float32 - 0.5f) * 1.1f};
+        attempt addProp(scene, r, lib, "cube", m, boxAt(at, Vec3{1.0f, 1.2f, 0.8f}, (k as float32 - 1.5f) * 0.25f));
+    }
+    // the helmet on a pedestal (turning, dissolving)
+    parts.box(s.dark, Vec3{8.1f, 0.0f, -3.4f}, Vec3{8.9f, 1.2f, -2.6f}, 2.0f);
+    attempt addProp(scene, r, lib, "helmet", attempt helmetGold(r, lib), scaled(Vec3{8.5f, 1.62f, -3.0f}, PI, 0.45f), 0.4f, true,
+                    attempt addDissolve(scene, r));
+    // three paintings on the red wall, each a canvas on a frame, and benches before them
+    let canvases = [Surface{pattern: Pattern::Marble, color: srgb(28, 52, 120), accent: srgb(236, 190, 80), roughness: 0.6f, seed: 9L},
+                    Surface{pattern: Pattern::Tiles, color: srgb(214, 78, 40), accent: srgb(240, 222, 176), roughness: 0.7f, repeat: 3L,
+                            seed: 13L},
+                    Surface{pattern: Pattern::Marble, color: srgb(234, 228, 212), accent: srgb(20, 20, 24), roughness: 0.6f, seed: 17L}];
+    let frame = attempt lib.material(r, "gilt", Surface{pattern: Pattern::Brushed, color: srgb(214, 170, 90), roughness: 0.35f, metallic: 1.0f});
+    for (k, surface in enumerate(canvases))
+    {
+        let cx = -5.0f + k as float32 * 6.0f;
+        let canvas = attempt lib.material(r, f"canvas {k}", surface);
+        parts.box(frame, Vec3{cx - 1.32f, 1.72f, INSIDE - 0.14f}, Vec3{cx + 1.32f, 3.48f, INSIDE - 0.04f});
+        parts.box(canvas, Vec3{cx - 1.2f, 1.8f, INSIDE - 0.17f}, Vec3{cx + 1.2f, 3.4f, INSIDE - 0.14f}, 2.4f);
+    }
+    let oak = attempt lib.material(r, "oak", Surface{pattern: Pattern::Wood, color: srgb(170, 116, 68), accent: srgb(116, 72, 38),
+                                                     roughness: 0.55f, seed: 71L});
+    attempt addProp(scene, r, lib, "bench", oak, scaled(Vec3{-2.0f, 0.0f, 3.9f}, 0.0f, 0.42f));
+    attempt addProp(scene, r, lib, "bench", oak, scaled(Vec3{4.0f, 0.0f, 3.9f}, 0.0f, 0.42f));
+
+    // track lights for the evening: over the spheres, the paintings, the blocks in relief and the helmet
+    let warm = Vec3{1.0f, 0.86f, 0.68f};
+    var spots: List<(Vec3, Vec3, float32, float32)>;     // from, to, intensity, aperture
+    for (x in [-3.6f, 3.6f]) { spots.append((Vec3{x, HIGH - 0.75f, -1.6f}, Vec3{x, 1.0f, 1.1f}, 70.0f, 0.78f)); }
+    for (k in Range(3L))
+    {
+        let cx = -5.0f + k as float32 * 6.0f;
+        spots.append((Vec3{cx, HIGH - 0.75f, 2.4f}, Vec3{cx, 2.6f, INSIDE}, 60.0f, 0.9f));
+    }
+    spots.append((Vec3{-6.0f, HIGH - 0.75f, -0.6f}, Vec3{-6.0f, 0.9f, -3.5f}, 60.0f, 0.88f));
+    spots.append((Vec3{8.5f, HIGH - 0.75f, -0.8f}, Vec3{8.5f, 1.6f, -3.0f}, 60.0f, 0.93f));
+    for (k, spot in enumerate(spots))
+    {
+        let (from, to, intensity, aperture) = spot;
+        scene.world.spawn(Spot{Name{f"track {k}"}, aim(from, to), SpotLight{warm, intensity, 4.0f, aperture, 0.85f}});
+        attempt addProp(scene, r, lib, "cube", s.black, boxAt(from + Vec3{0.0f, 0.12f, 0.0f}, Vec3{0.16f, 0.24f, 0.16f}), 0.0f, false);
+    }
+    return;
+}
+
+// ---- the studio
+
+def addStudio(scene: Scene&, r: Renderer&, lib: Library&, parts: Parts&, s: const Stuff&) -> Result<void>
+{
+    let center = Vec3{18.4f, 0.0f, 0.0f};
+    // the car, turning on a steel disc
+    let steel = attempt lib.named(r, "steel");
+    let paint = attempt lib.material(r, "red paint", Surface{pattern: Pattern::Flakes, color: srgb(150, 8, 14), roughness: 0.14f, seed: 47L});
+    let disc = Transform{center + Vec3{0.0f, 0.0f, 0.0f}, Quat::axisAngle(Vec3{1.0f, 0.0f, 0.0f}, -PI * 0.5f), Vec3{1.45f, 1.45f, 0.14f}};
+    attempt addProp(scene, r, lib, "coin", steel, disc, 0.25f);
+    attempt addProp(scene, r, lib, "mclaren", paint, scaled(center + Vec3{0.0f, 0.33f, 0.0f}, 0.6f, 0.7f), 0.25f);
+    // the softboxes: a big one overhead, a warm strip to the south and a cool one to the north, and a low band of
+    // light along the east wall
+    let white = attempt glowing(r, lib, "softbox white", srgb(255, 252, 246), 1.6f);
+    let warmGlow = attempt glowing(r, lib, "softbox warm", srgb(255, 196, 150), 1.6f);
+    let coolGlow = attempt glowing(r, lib, "softbox cool", srgb(160, 200, 255), 1.6f);
+    let down = Vec3{0.0f, -1.0f, 0.0f};
+    let x = Vec3{1.0f, 0.0f, 0.0f};
+    let y = Vec3{0.0f, 1.0f, 0.0f};
+    addPanel(scene, parts, white, center + Vec3{0.0f, 5.4f, 0.0f}, down, Vec3{0.0f, 0.0f, 1.0f}, 5.0f, 2.4f, Vec3{1.0f, 0.98f, 0.95f},
+             8.0f, 9.0f);
+    addPanel(scene, parts, warmGlow, center + Vec3{0.0f, 2.4f, -5.6f}, Vec3{0.0f, 0.0f, 1.0f}, y, 1.2f, 3.6f, Vec3{1.0f, 0.72f, 0.5f},
+             8.0f, 9.0f);
+    addPanel(scene, parts, coolGlow, center + Vec3{0.0f, 2.4f, 5.6f}, Vec3{0.0f, 0.0f, -1.0f}, y, 1.2f, 3.6f, Vec3{0.55f, 0.75f, 1.0f},
+             8.0f, 9.0f);
+    addPanel(scene, parts, white, Vec3{24.55f, 0.35f, 0.0f}, Vec3{-1.0f, 0.0f, 0.0f}, y, 11.0f, 0.12f, Vec3{1.0f, 0.98f, 0.95f}, 8.0f, 6.0f,
+             0.04f);
+    // the softboxes' frames and stands
+    for (z in [-5.6f, 5.6f])
+    {
+        parts.box(s.black, Vec3{center.x - 0.05f, 0.0f, z - 0.05f}, Vec3{center.x + 0.05f, 0.6f, z + 0.05f}, 1.0f);
+    }
+    parts.box(s.black, Vec3{center.x - 0.06f, 5.5f, -0.06f}, Vec3{center.x + 0.06f, HIGH, 0.06f}, 1.0f);
+    // two spheres that mirror them: chrome, and black lacquer
+    let chrome = attempt lib.material(r, "mirror", Surface{color: srgb(246, 246, 248), roughness: 0.02f, metallic: 1.0f}, 64L);
+    let lacquer = attempt lib.material(r, "sphere 7", sphereSurfaces()[7]);
+    parts.box(s.dark, Vec3{13.6f, 0.0f, -4.6f}, Vec3{14.6f, 0.6f, -3.6f}, 2.0f);
+    attempt addProp(scene, r, lib, "uvSphere", chrome, scaled(Vec3{14.1f, 1.1f, -4.1f}, 0.0f, 0.5f));
+    parts.box(s.dark, Vec3{22.2f, 0.0f, 3.6f}, Vec3{23.2f, 0.6f, 4.6f}, 2.0f);
+    attempt addProp(scene, r, lib, "uvSphere", lacquer, scaled(Vec3{22.7f, 1.1f, 4.1f}, 0.0f, 0.5f));
+    return;
+}
+
+// ---- the color room
+
+def addColorRoom(scene: Scene&, r: Renderer&, lib: Library&, parts: Parts&, s: const Stuff&) -> Result<void>
+{
+    // the box: open to the east, red to the south and green to the north, white inside, lit from its ceiling
+    let red = attempt lib.material(r, "cornell red", Surface{color: srgb(180, 30, 26), roughness: 0.95f});
+    let green = attempt lib.material(r, "cornell green", Surface{color: srgb(40, 150, 48), roughness: 0.95f});
+    let white = attempt lib.material(r, "cornell white", Surface{color: srgb(230, 228, 222), roughness: 0.95f});
+    let (back, front) = (-24.6f, -20.4f);
+    parts.box(red, Vec3{back, 0.0f, -2.4f}, Vec3{front, 4.5f, -2.1f});
+    parts.box(green, Vec3{back, 0.0f, 2.1f}, Vec3{front, 4.5f, 2.4f});
+    parts.box(white, Vec3{back, 4.2f, -2.4f}, Vec3{front, 4.5f, 2.4f});
+    parts.box(white, Vec3{back, 0.0f, -2.1f}, Vec3{front, 0.02f, 2.1f});
+    parts.box(white, Vec3{back, 0.0f, -2.1f}, Vec3{back + 0.02f, 4.2f, 2.1f});
+    attempt addProp(scene, r, lib, "cube", white, boxAt(Vec3{-23.1f, 1.22f, -0.8f}, Vec3{1.2f, 2.4f, 1.2f}, 0.3f));
+    attempt addProp(scene, r, lib, "cube", white, boxAt(Vec3{-21.7f, 0.62f, 0.9f}, Vec3{1.2f, 1.2f, 1.2f}, -0.3f));
+    let lamp = attempt glowing(r, lib, "lamp white", srgb(255, 244, 226), 3.0f);
+    addPanel(scene, parts, lamp, Vec3{-22.5f, 4.17f, 0.0f}, Vec3{0.0f, -1.0f, 0.0f}, Vec3{1.0f, 0.0f, 0.0f}, 1.2f, 1.2f,
+             Vec3{1.0f, 0.94f, 0.86f}, 15.0f, 7.0f, 0.03f);
+
+    // the tubes along the north wall, each a glowing rectangle, over a black pool
+    let colors = [srgb(255, 40, 150), srgb(40, 220, 255), srgb(255, 170, 30), srgb(70, 255, 120)];
+    for (k in Range(7L))
+    {
+        let color = colors[k % 4L];
+        let tube = attempt glowing(r, lib, f"tube {k % 4L}", color, 3.0f);
+        let tx = -19.6f + k as float32 * 1.3f;
+        let linear = Vec3{powf(color.x, 2.2f), powf(color.y, 2.2f), powf(color.z, 2.2f)};
+        let peak = maxf(linear.x, maxf(linear.y, linear.z));
+        addPanel(scene, parts, tube, Vec3{tx, 2.5f, INSIDE - 0.3f}, Vec3{0.0f, 0.0f, -1.0f}, Vec3{0.0f, 1.0f, 0.0f}, 0.08f, 3.6f,
+                 linear / peak, 15.0f * peak, 7.0f, 0.08f);
+    }
+    let (lo, hi) = (Vec3{-19.6f, 0.0f, 2.2f}, Vec3{-11.4f, 0.0f, 5.4f});
+    parts.box(s.dark, Vec3{lo.x, 0.0f, lo.z}, Vec3{hi.x, 0.3f, lo.z + 0.3f}, 2.0f);
+    parts.box(s.dark, Vec3{lo.x, 0.0f, hi.z - 0.3f}, Vec3{hi.x, 0.3f, hi.z}, 2.0f);
+    parts.box(s.dark, Vec3{lo.x, 0.0f, lo.z + 0.3f}, Vec3{lo.x + 0.3f, 0.3f, hi.z - 0.3f}, 2.0f);
+    parts.box(s.dark, Vec3{hi.x - 0.3f, 0.0f, lo.z + 0.3f}, Vec3{hi.x, 0.3f, hi.z - 0.3f}, 2.0f);
+    parts.box(s.water, Vec3{lo.x + 0.3f, 0.0f, lo.z + 0.3f}, Vec3{hi.x - 0.3f, 0.22f, hi.z - 0.3f}, 6.0f);
+    return;
+}
+
+def buildGallery(r: Renderer&, view: View, hour: float32) -> Result<Scene>
+{
+    var scene: Scene;
+    var lib: Library;
+    var parts: Parts;
+    let s = attempt stuffOf(r, lib);
+    addShell(parts, s);
+    attempt addHall(scene, r, lib, parts, s);
+    attempt addStudio(scene, r, lib, parts, s);
+    attempt addColorRoom(scene, r, lib, parts, s);
+    attempt parts.spawn(scene, r);
+    // the land round about, under the courtyard and out to the horizon (not in the field: it would stretch it)
+    var land: MeshData;
+    addFace(land, Vec3{-400.0f, -0.35f, 400.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 800.0f, 800.0f, 4.0f);
+    scene.world.spawn(Prop{Name{"land"}, Transform{}, Model{attempt r.addMesh(land), s.grass, false}});
+
+    // the sun, turned so that through the afternoon it comes in at the south windows and across the hall
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    scene.setDaylight(Daylight{hour, radians(50.0f), radians(-40.0f)});
+    player(scene, view, 600.0f, 6.0f);
+    scene.environment.glow = 1.0f;
+    scene.environment.bloom = 0.015f;
+    scene.environment.fogStart = 200.0f;
+    scene.environment.fogEnd = 900.0f;
+    // light bouncing round the gallery, the sun's and the sky's, and the gallery's own lights' (which stay put); and
+    // the camera adapting between the sunlit hall and the rooms either side of it
+    scene.environment.bounceLamps = true;
+    attempt r.buildGlobalIllumination(scene);
+    scene.environment.autoExposure = 0.08f;
+    return scene;
+}

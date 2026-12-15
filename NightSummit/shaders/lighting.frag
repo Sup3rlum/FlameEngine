@@ -1,10 +1,13 @@
 #version 460
 // Lighting.frag: the deferred lighting pass. Everything is lit in view space from the G-buffer: the Cook-Torrance
 // BRDF (CookTorrance.hlsl) for each directional, point and spot light, the sun's shadow from its cascades (variance
-// shadow maps), rectangle lights by linearly transformed cosines (which Flame didn't have), an ambient term from the
-// sky and ground, emission, and exponential-squared fog toward the sun. Where nothing was drawn, the sky.
+// shadow maps), rectangle lights by linearly transformed cosines (which Flame didn't have), an ambient term from
+// global illumination's probes, the environment map or the sky and ground, emission, and exponential-squared fog
+// toward the sun. Where nothing was drawn, the sky. Over both, the emission's glow (glow.frag), where the scene has
+// it.
 #include "common.glsl"
 #include "sky.glsl"
+#include "area.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D depthMap;
 layout(set = 0, binding = 1) uniform sampler2D normalMap;
@@ -15,6 +18,7 @@ layout(set = 0, binding = 5) uniform sampler2D occlusionMap;
 layout(set = 0, binding = 6) uniform sampler2DArray shadowMap;
 layout(set = 0, binding = 7) uniform sampler2D ltcInverses;     // the area lights' table (flame::ltc)
 layout(set = 0, binding = 8) uniform sampler2D ltcAmplitudes;
+layout(set = 0, binding = 9) uniform sampler2D glowMap;         // the emission, blurred (Renderer::renderGlow)
 
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
@@ -162,41 +166,6 @@ vec3 spotLight(SpotLight light, PBRData pbr)
 // ---- area lights: linearly transformed cosines (Heitz et al. 2016). flame::ltc fits the table, and checks the same
 // integral against brute force.
 
-// An edge's part in Lambert's formula for the clamped cosine's integral over a polygon (unit vectors a to b).
-float edgeIntegral(vec3 a, vec3 b)
-{
-    float x = clamp(dot(a, b), -0.9999, 0.9999);
-    return (a.x * b.y - a.y * b.x) * acos(x) * inversesqrt(1.0 - x * x) / (2.0 * PI);
-}
-
-// The clamped cosine's integral over a quad (its corners relative to the point, in the cosine's space), clipped to
-// the horizon: edge by edge, cutting any that crosses it and closing the cut along it. Positive when the corners go
-// round counterclockwise seen from above.
-float quadIntegral(vec3 p[4])
-{
-    float sum = 0.0;
-    vec3 exit = vec3(0.0);
-    vec3 entry = vec3(0.0);
-    bool cut = false;
-    for (int i = 0; i < 4; i++)
-    {
-        vec3 a = p[i];
-        vec3 b = p[(i + 1) & 3];
-        bool up = a.z > 0.0;
-        if (up && b.z > 0.0) { sum += edgeIntegral(normalize(a), normalize(b)); }
-        else if (up != (b.z > 0.0))
-        {
-            vec3 c = mix(a, b, a.z / (a.z - b.z));
-            c.z = 0.0;
-            if (up) { sum += edgeIntegral(normalize(a), normalize(c)); exit = c; }
-            else { sum += edgeIntegral(normalize(c), normalize(b)); entry = c; }
-            cut = true;
-        }
-    }
-    if (cut) { sum += edgeIntegral(normalize(exit), normalize(entry)); }
-    return sum;
-}
-
 // What a point sees of the area lights: for each, the cosine's integral over the light (in the frame of the normal:
 // `toLocal`) for the diffuse part, and the transformed cosine's (`toLobe`) for the specular, scaled by how much the
 // lobe reflects (`reflectance`). Each fades out toward its range.
@@ -242,18 +211,34 @@ vec3 areaLights(PBRData pbr)
     return sum;
 }
 
-// In place of CalcAmbientLight's environment maps: light from the sky above and the ground below (sky.glsl).
+// CalcAmbientLight: light from the environment map, or from the sky above and the ground below (sky.glsl); or, where
+// the scene has global illumination, the diffuse part from its probes (gi.glsl), which bring the sky's light and the
+// light bounced off everything else, as far as it reaches.
 vec3 ambientLight(PBRData pbr)
 {
     vec3 worldNormal = mat3(draw.frame.inverseView) * pbr.normal;
-    AmbientSpecular s = ambientSpecular(pbr.normal, pbr.viewDir, pbr.fresnel0, pbr.roughness, pbr.ao);
-    vec3 diffuse = hemisphereLight(worldNormal) * pbr.albedo * (1.0 - s.reflectance) * (1.0 - pbr.metallic) * pbr.ao *
-                   draw.frame.fog.w;
+    AmbientSpecular s = ambientSpecular(pbr.normal, pbr.viewDir, pbr.fresnel0, pbr.roughness, pbr.ao, pbr.position);
+    vec3 light = hemisphereLight(worldNormal) * draw.frame.fog.w;
+    if (giOn())
+    {
+        vec3 world = (draw.frame.inverseView * vec4(pbr.position, 1.0)).xyz;
+        vec4 g = giIrradianceAt(world, worldNormal, giBias(worldNormal, mat3(draw.frame.inverseView) * -pbr.viewDir));
+        light = mix(light, g.rgb, g.a);
+    }
+    vec3 diffuse = light * pbr.albedo * (1.0 - s.reflectance) * (1.0 - pbr.metallic) * pbr.ao;
     return diffuse + s.seen * s.reflectance * s.visible;
 }
 
 vec3 skyAt(vec3 worldDir)
 {
+    if (hasEnvironment())
+    {
+        // the panorama, and the sun's disc where the sun is (the panorama's own is dimmed: env_decode.frag)
+        vec3 sky = environmentSkyAt(worldDir);
+        if (draw.frame.counts.x < 0.5) { return sky; }
+        float toSun = max(dot(worldDir, -normalize(draw.frame.dirLights[0].direction.xyz)), 0.0);
+        return sky + draw.frame.dirLights[0].radiance.rgb * pow(toSun, 900.0) * 40.0;
+    }
     vec3 color = skyGradient(worldDir);
     if (draw.frame.counts.x > 0.5)
     {
@@ -284,6 +269,14 @@ vec3 fog(vec3 color, vec3 viewVector)
     return mix(fogColor, color, f);
 }
 
+// The emission's glow round this pixel, as bright as emission is (Flame added its blurred emission in place of the
+// emission, so the glow covers the emission too).
+vec3 glowAt(vec2 uv)
+{
+    float strength = draw.frame.extra.z;
+    return strength > 0.0 ? texture(glowMap, uv).rgb * strength * 5.0 : vec3(0.0);
+}
+
 void main()
 {
     float depth = texture(depthMap, vUv).r;
@@ -292,7 +285,7 @@ void main()
     if (depth >= 1.0)
     {
         vec3 dir = normalize(mat3(draw.frame.inverseView) * position);
-        outColor = vec4(skyAt(dir), 1.0);
+        outColor = vec4(skyAt(dir) + glowAt(vUv), 1.0);
         return;
     }
     vec4 albedo = texture(albedoMap, vUv);
@@ -315,5 +308,5 @@ void main()
     radiance += areaLights(pbr);
     radiance += ambientLight(pbr);
     vec3 color = radiance + texture(emissiveMap, vUv).rgb * 5.0;
-    outColor = vec4(fog(color, -position), albedo.a);
+    outColor = vec4(fog(color, -position) + glowAt(vUv), albedo.a);
 }

@@ -1,6 +1,6 @@
 // scenes::common - what the showcase's scenes are built with: the renderer's meshes and materials by name, loaded
 // or made once (Library); glTF models, texture sets and static batches (Models, Recipe, Batches); props and
-// characters; and the camera's preset views.
+// characters; environment maps; and the camera's preset views.
 
 import std::io;
 import std::string;
@@ -15,6 +15,7 @@ import flame::scene;
 import flame::materials;
 import flame::renderer;
 import flame::gltf;
+import flame::environment;
 
 const ASSETS = "../Showcase/Assets/";
 const DOWNLOADS = "assets/";        // Poly Haven's models and textures, as `nsc fetch.ns --run` fetches them
@@ -407,15 +408,48 @@ def addSlab(mesh: MeshData&, lo: Vec3, hi: Vec3, tile: float32)
 }
 
 def addProp(scene: Scene&, r: Renderer&, lib: Library&, model: const String&, material: int64, at: Transform,
-            spin: float32 = 0.0f, shadows: bool = true) -> Result<void>
+            spin: float32 = 0.0f, shadows: bool = true, dissolve: int64 = -1L) -> Result<void>
 {
     let mesh = attempt lib.mesh(r, model);
-    if (spin != 0.0f)
-    {
-        scene.world.spawn(Turntable{Name{model}, at, Model{mesh, material, shadows}, Spin{Vec3{0.0f, 1.0f, 0.0f}, spin}});
-    }
-    else { scene.world.spawn(Prop{Name{model}, at, Model{mesh, material, shadows}}); }
+    let m = Model{mesh, material, shadows, dissolve: dissolve};
+    if (spin != 0.0f) { scene.world.spawn(Turntable{Name{model}, at, m, Spin{Vec3{0.0f, 1.0f, 0.0f}, spin}}); }
+    else { scene.world.spawn(Prop{Name{model}, at, m}); }
     return;
+}
+
+// Lights the scene from Poly Haven's HDR panorama `name` (assets/<name>/<name>_4k.hdr, which `nsc fetch.ns --run
+// skies` downloads), which is its sky too, turned right round y by `turn` (radians) and `brightness` times as bright;
+// and puts the sun where the panorama's is (Scene::enterMap; Scene::leaveMap goes back to the time of day). Without
+// the download, the scene keeps the sky's gradient and its time of day, and says so.
+def useEnvironment(scene: Scene&, r: Renderer&, name: const String&, turn: float32 = 0.0f, brightness: float32 = 1.0f)
+    -> Result<void>
+{
+    let path = DOWNLOADS + name + "/" + name + "_4k.hdr";
+    if (!fs::exists(path))
+    {
+        eprint(f"flame: no {path} (`nsc fetch.ns --run skies` downloads it): the sky's gradient lights the scene instead");
+        return;
+    }
+    let panorama = attempt loadHdr(path);
+    attempt r.setEnvironment(panorama);
+    scene.enterMap(brightness, turn, findSun(panorama));
+    return;
+}
+
+// The dissolving helmet's material: the levels' gold, polished nearly to a mirror.
+def helmetGold(r: Renderer&, lib: Library&) -> Result<int64>
+{
+    var gold = surfaceOf("gold");
+    gold.roughness = 0.06f;
+    return lib.material(r, "polished gold", gold);
+}
+
+// A dissolve with Flame's look (blue sparks at the cut, swinging once every 2 pi seconds), its noise a material of
+// its own; its index in scene.dissolves, for Model.dissolve.
+def addDissolve(scene: Scene&, r: Renderer&) -> Result<int64>
+{
+    let noise = attempt r.addMaterial(dissolveNoise());
+    return scene.addDissolve(Dissolve{noise: noise});
 }
 
 // A rigged model playing an animation (model.fl3d, and clip.fl3d.anim: its own unless another rig's is named),

@@ -1,0 +1,334 @@
+// flame::environment - HDR environment maps. Flame lit and reflected its scenes from one (EnvironmentMap: a sky
+// cube map, its reflections blurred for each roughness, and the light it sheds on a surface facing each way, which
+// FlameEncoder made from an HDR panorama into the .flenv files the levels loaded, which aren't in the repository).
+// Here the panoramas are Radiance .hdr images, as Poly Haven gives them (fetch.ns downloads them): this reads one,
+// finds its sun, and says where a direction is in it; the renderer makes the rest on the GPU (Renderer::setEnvironment).
+//
+// A .hdr file is a text header ("#?RADIANCE", "FORMAT=32-bit_rle_rgbe" and other lines, then an empty one), a size
+// line ("-Y height +X width": rows from the top, each from the left), then the rows. A texel is four bytes, red, green
+// and blue sharing an exponent: (byte + 0.5) * 2^(exponent - 136), and nothing if the exponent is 0. A row is mostly
+// run-length coded: the bytes 2, 2 and the width (high byte, low byte), then each of the four channels in turn, as
+// runs (a count above 128, then a byte repeated that count less 128 times) and literals (a count up to 128, then
+// that many bytes). Otherwise its texels are as they are, except that 1, 1, 1, n repeats the texel before n times
+// (n shifted up by 8 more for each such texel in a row): the older coding.
+//
+// A panorama is equirectangular: across it, the compass all the way round, the middle looking along +z and the right
+// along +x (as yaw does); down it, from straight up to straight down. shaders/panorama.glsl maps it the same way.
+
+import std::io;
+import std::string;
+import std::collections;
+import std::optional;
+import std::math;
+import flame::math;
+
+const MOST_TEXELS = 67108864L;      // 8192 by 8192: anything bigger is more than the renderer would use
+
+struct Panorama
+{
+    var width: int64;
+    var height: int64;
+    var texels: List<uint8>;        // four bytes a texel (red, green, blue, exponent), the rows from the top
+}
+
+// The .hdr file at `path`.
+def loadHdr(path: const String&) -> Result<Panorama>
+{
+    let bytes = attempt readFile(path) else "reading an HDR image";
+    return readHdr(bytes, path);
+}
+
+// An .hdr file's bytes (`name` says which, in what goes wrong).
+def readHdr(bytes: const String&, name: const String&) -> Result<Panorama>
+{
+    // the header: lines up to an empty one, then the size
+    var at = 0L;
+    var lines: List<String>;
+    var sizeLine = String("");
+    var inHeader = true;
+    while (true)
+    {
+        let found = bytes.findFrom("\n", at);
+        if (found.isNone() || lines.len() > 64L)
+        {
+            eprint(f"flame: {name}: not a Radiance HDR image (its header doesn't end)");
+            return Error("not an HDR image");
+        }
+        let end = found.valueOr(0L);
+        let line = bytes.substring(at, end);
+        at = end + 1L;
+        if (!inHeader)
+        {
+            sizeLine = line;
+            break;
+        }
+        if (line.len() == 0L) { inHeader = false; }
+        else { lines.append(line); }
+    }
+    if (lines.len() == 0L || !lines[0].startsWith("#?"))
+    {
+        eprint(f"flame: {name}: not a Radiance HDR image");
+        return Error("not an HDR image");
+    }
+    for (line in lines)
+    {
+        if (line.startsWith("FORMAT=") && line != "FORMAT=32-bit_rle_rgbe")
+        {
+            eprint(f"flame: {name}: its texels are '{line[7:]}', not RGB");
+            return Error("an HDR image of another kind");
+        }
+    }
+    let size = sizeLine.splitWhitespace();
+    if (size.len() != 4L || size[0] != "-Y" || size[2] != "+X")
+    {
+        eprint(f"flame: {name}: its rows aren't top to bottom, left to right ('{sizeLine}')");
+        return Error("an HDR image laid out another way");
+    }
+    let height = size[1].toInt64().valueOr(0L);
+    let width = size[3].toInt64().valueOr(0L);
+    if (width <= 0L || height <= 0L || width > 32767L || width * height > MOST_TEXELS)
+    {
+        eprint(f"flame: {name}: {width} by {height} texels");
+        return Error("an HDR image of a size it can't be");
+    }
+
+    var out = Panorama{width, height, List<uint8>::filled(0 as uint8, width * height * 4L)};
+    let p = bytes.cstr() as uint8*;
+    let n = bytes.len();
+    for (y in Range(height))
+    {
+        let row = y * width * 4L;
+        if (at + 4L > n) { return endsEarly(name); }
+        let coded = width >= 8L && p[at] as int64 == 2L && p[at + 1L] as int64 == 2L && ((p[at + 2L] as int64) & 128L) == 0L;
+        if (coded)
+        {
+            if (((p[at + 2L] as int64) << 8L | p[at + 3L] as int64) != width)
+            {
+                eprint(f"flame: {name}: row {y} says it is another width");
+                return Error("a broken HDR image");
+            }
+            at += 4L;
+            for (c in Range(4L))
+            {
+                var x = 0L;
+                while (x < width)
+                {
+                    if (at >= n) { return endsEarly(name); }
+                    let count = p[at] as int64;
+                    at++;
+                    let run = count > 128L;
+                    let many = run ? count - 128L : count;
+                    if (many == 0L || x + many > width)
+                    {
+                        eprint(f"flame: {name}: row {y} runs past its end");
+                        return Error("a broken HDR image");
+                    }
+                    if (at + (run ? 1L : many) > n) { return endsEarly(name); }
+                    for (i in Range(many)) { out.texels[row + (x + i) * 4L + c] = p[run ? at : at + i]; }
+                    at += run ? 1L : many;
+                    x += many;
+                }
+            }
+            continue;
+        }
+        // as they are, or the older coding's repeats
+        var x = 0L;
+        var shift = 0L;
+        while (x < width)
+        {
+            if (at + 4L > n) { return endsEarly(name); }
+            if (p[at] as int64 == 1L && p[at + 1L] as int64 == 1L && p[at + 2L] as int64 == 1L)
+            {
+                let times = (p[at + 3L] as int64) << shift;
+                if (x == 0L || x + times > width)
+                {
+                    eprint(f"flame: {name}: row {y} repeats what isn't there");
+                    return Error("a broken HDR image");
+                }
+                for (i in Range(times))
+                {
+                    for (c in Range(4L)) { out.texels[row + (x + i) * 4L + c] = out.texels[row + (x - 1L) * 4L + c]; }
+                }
+                x += times;
+                shift += 8L;
+                at += 4L;
+                continue;
+            }
+            for (c in Range(4L)) { out.texels[row + x * 4L + c] = p[at + c]; }
+            x++;
+            shift = 0L;
+            at += 4L;
+        }
+    }
+    return out;
+}
+
+def endsEarly(name: const String&) -> Result<Panorama>
+{
+    eprint(f"flame: {name} ends early");
+    return Error("the HDR image ends early");
+}
+
+// What a texel's four bytes stand for.
+def rgbeValue(r: uint8, g: uint8, b: uint8, e: uint8) -> Vec3
+{
+    if (e as int64 == 0L) { return Vec3{}; }
+    let scale = powf(2.0f, e as float32 - 136.0f);
+    return Vec3{(r as float32 + 0.5f) * scale, (g as float32 + 0.5f) * scale, (b as float32 + 0.5f) * scale};
+}
+
+def texelAt(p: const Panorama&, x: int64, y: int64) -> Vec3
+{
+    let at = (y * p.width + x) * 4L;
+    return rgbeValue(p.texels[at], p.texels[at + 1L], p.texels[at + 2L], p.texels[at + 3L]);
+}
+
+// The direction at (u, v) in a panorama, each 0 to 1.
+def panoramaDirection(u: float32, v: float32) -> Vec3
+{
+    let around = (u - 0.5f) * 2.0f * PI;
+    let down = v * PI;
+    return Vec3{sinf(around) * sinf(down), cosf(down), cosf(around) * sinf(down)};
+}
+
+// Where a direction (of length 1) is in a panorama.
+def panoramaUv(d: Vec3) -> Vec2
+{
+    return Vec2{atan2f(d.x, d.z) / (2.0f * PI) + 0.5f, acos(clampf(d.y, -1.0f, 1.0f) as float64) as float32 / PI};
+}
+
+// The direction toward the panorama's sun: the middle of its brightest spot, if it has one far brighter than the
+// sky round it (an overcast sky, or one the sun is outside, has none).
+def findSun(p: const Panorama&) -> Optional<Vec3>
+{
+    var scales = List<float32>::filled(0.0f, 256L);
+    for (e in Range(1L, 256L)) { scales[e] = powf(2.0f, e as float32 - 136.0f); }
+    let brightness = (at: int64) => {
+        let s = scales[p.texels[at + 3L] as int64];
+        return (0.2126f * (p.texels[at] as float32 + 0.5f) + 0.7152f * (p.texels[at + 1L] as float32 + 0.5f) +
+                0.0722f * (p.texels[at + 2L] as float32 + 0.5f)) * s;
+    };
+    var most = 0.0f;
+    var brightest = 0L;
+    var sum = 0.0f;
+    let count = p.width * p.height;
+    for (i in Range(count))
+    {
+        let b = brightness(i * 4L);
+        sum += b;
+        if (b > most)
+        {
+            most = b;
+            brightest = i;
+        }
+    }
+    if (count == 0L || most < 50.0f * sum / count as float32) { return null; }
+    // the spot: what's at least a quarter as bright, within 10 degrees of the brightest texel, weighed by its
+    // brightness and how much of the sphere it covers
+    let toward = panoramaDirection(((brightest % p.width) as float32 + 0.5f) / p.width as float32,
+                                   ((brightest / p.width) as float32 + 0.5f) / p.height as float32);
+    let reach = cosf(radians(10.0f));
+    var middle = Vec3{};
+    for (y in Range(p.height))
+    {
+        let v = (y as float32 + 0.5f) / p.height as float32;
+        let cover = sinf(v * PI);
+        for (x in Range(p.width))
+        {
+            let b = brightness((y * p.width + x) * 4L);
+            if (b < most * 0.25f) { continue; }
+            let d = panoramaDirection((x as float32 + 0.5f) / p.width as float32, v);
+            if (dot(d, toward) < reach) { continue; }
+            middle = middle + d * (b * cover);
+        }
+    }
+    return normalize(middle);
+}
+
+// ---- tests
+
+// An .hdr file's bytes: the header, and the rows as given.
+def hdrBytes(width: int64, height: int64, rows: const List<int64>&) -> String
+{
+    var s = f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1.0\n\n-Y {height} +X {width}\n";
+    for (b in rows) { s.push(b as int8); }
+    return s;
+}
+
+def byteIs(p: const Panorama&, at: int64, value: int64) -> bool { return p.texels[at] as int64 == value; }
+
+test "a run-length coded .hdr row reads back as the texels it codes"
+{
+    // eight texels: red a run of 8 times 100; green literals 0 to 7; blue a run of 3, then 5 literals; exponents 129
+    let rows = [2L, 2L, 0L, 8L, 136L, 100L, 8L, 0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 131L, 50L, 5L, 9L, 9L, 9L, 9L, 200L,
+                136L, 129L];
+    match readHdr(hdrBytes(8L, 1L, rows), String("test"))
+    {
+        ok p =>
+        {
+            expect(p.width == 8L && p.height == 1L);
+            expect(byteIs(p, 0L, 100L) && byteIs(p, 1L, 0L) && byteIs(p, 2L, 50L) && byteIs(p, 3L, 129L));
+            expect(byteIs(p, 28L, 100L) && byteIs(p, 29L, 7L) && byteIs(p, 30L, 200L) && byteIs(p, 31L, 129L));
+            expect(near(texelAt(p, 0L, 0L).x, 100.5f / 128.0f));
+        },
+        error e => expect(false),
+    }
+}
+
+test "an .hdr's flat rows read as they are, and the older coding repeats the texel before"
+{
+    // two texels as they are, then 1, 1, 1, 2: the second twice more
+    match readHdr(hdrBytes(4L, 1L, [10L, 20L, 30L, 128L, 40L, 50L, 60L, 130L, 1L, 1L, 1L, 2L]), String("test"))
+    {
+        ok p =>
+        {
+            expect(byteIs(p, 4L, 40L) && byteIs(p, 8L, 40L) && byteIs(p, 12L, 40L) && byteIs(p, 15L, 130L));
+            expect(near(texelAt(p, 0L, 0L).y, 20.5f / 256.0f));
+        },
+        error e => expect(false),
+    }
+}
+
+test "a broken .hdr is turned away"
+{
+    let name = String("test");
+    expect(readHdr(String("P6\n\n-Y 1 +X 1\n"), name).isError());                              // not one
+    expect(readHdr(hdrBytes(8L, 1L, [2L, 2L, 0L, 8L, 136L]), name).isError());                    // ends early
+    expect(readHdr(hdrBytes(8L, 1L, [2L, 2L, 0L, 8L, 137L, 1L]), name).isError());                // runs past
+    expect(readHdr(hdrBytes(8L, 1L, [2L, 2L, 0L, 9L, 136L, 1L]), name).isError());                // other width
+    expect(readHdr(hdrBytes(4L, 1L, [1L, 1L, 1L, 2L]), name).isError());                          // repeats nothing
+    expect(readHdr(String("#?RADIANCE\n\n+Y 1 +X 1\nabcd"), name).isError());                    // upside down
+    expect(readHdr(String("#?RADIANCE\n\n-Y 100000 +X 100000\n"), name).isError());             // too big
+    expect(readHdr(String("#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\nabcd"), name).isError());   // not RGB
+}
+
+test "a panorama's middle looks along +z, its right along +x, its top up, and directions find their place"
+{
+    expect(nearv(panoramaDirection(0.5f, 0.5f), Vec3{0.0f, 0.0f, 1.0f}));
+    expect(nearv(panoramaDirection(0.75f, 0.5f), Vec3{1.0f, 0.0f, 0.0f}));
+    expect(near(panoramaDirection(0.3f, 0.0f).y, 1.0f));
+    for (u, v in [(0.1f, 0.2f), (0.6f, 0.5f), (0.9f, 0.85f)])
+    {
+        let back = panoramaUv(panoramaDirection(u, v));
+        expect(absf(back.x - u) < 1e-3f && absf(back.y - v) < 1e-3f);
+    }
+}
+
+test "the sun is the middle of a panorama's brightest spot, and an even sky has none"
+{
+    var p = Panorama{64L, 32L, List<uint8>::filled(0 as uint8, 64L * 32L * 4L)};
+    for (i in Range(64L * 32L))
+    {
+        for (c in Range(3L)) { p.texels[i * 4L + c] = 128 as uint8; }
+        p.texels[i * 4L + 3L] = 129 as uint8;
+    }
+    expect(findSun(p).isNone());
+    // a bright 2 by 2 spot whose middle is at (40, 10)
+    for (x, y in [(39L, 9L), (40L, 9L), (39L, 10L), (40L, 10L)]) { p.texels[(y * 64L + x) * 4L + 3L] = 145 as uint8; }
+    let expected = panoramaDirection(40.0f / 64.0f, 10.0f / 32.0f);
+    match findSun(p)
+    {
+        Some(sun) => expect(dot(sun, expected) > 0.999f),
+        None => expect(false),
+    }
+}

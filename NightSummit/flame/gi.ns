@@ -1,0 +1,189 @@
+// flame::gi - global illumination from probes: dynamic diffuse global illumination (Majercik, Guertin,
+// Nowrouzezahrai and McGuire, "Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields", 2019), its
+// rays traced in software, through a distance field of the scene, instead of by ray tracing hardware. Flame had
+// nothing like it: its ambient light came from the sky alone.
+//
+// When a scene loads (Renderer::buildGlobalIllumination), its static meshes are voxelized on the GPU into a volume
+// of their colors and normals, and a distance field is grown from them by jump flooding: how far each voxel is from
+// the nearest surface. A grid of probes is laid over the same space; each is moved out of surfaces it is too close
+// to, and switched off if it is inside something (too many of its rays meet the backs of surfaces) or too far from
+// any surface to light one.
+//
+// Then (GI_SETTLE times over), and each frame after (Renderer::updateGlobalIllumination, GI_UPDATE probes a frame,
+// in turn), each probe traces GI_RAYS rays through the field, turned at random each update. A ray that meets a
+// surface brings back its light: the sun's, with a shadow ray toward it, and the probes' own from their last update,
+// so light bounces once more each update; one that leaves the scene brings the sky's. The rays are blended into each
+// probe's irradiance and its distances to what is round it, both octahedral maps in two atlases, over the last updates
+// (hysteresis). The lighting pass then takes a surface's diffuse ambient light from the 8 probes round it
+// (shaders/gi.glsl), each weighted by whether it can see the surface (Chebyshev's bound on its distances, as variance
+// shadow maps do), so light doesn't leak through walls.
+
+import std::collections;
+import std::math;
+import flame::math;
+
+const GI_RAYS = 128L;                // rays a probe traces each update (gi.glsl's GI_RAYS)
+const GI_IRRADIANCE_TILE = 8L;       // a probe's irradiance: 6 by 6 texels, with a border of one round them
+const GI_DEPTH_TILE = 16L;           // its distances: 14 by 14, with a border
+const GI_MOST_VOXELS = 8388608L;     // the most voxels a scene gets (about 100 MB of them kept, twice that while built)
+const GI_LONGEST = 1000L;            // the most along a side (the flood packs a voxel's place into 30 bits)
+const GI_PROBES = 8192L;             // about how many probes a scene gets
+const GI_UPDATE = 1536L;             // probes updated a frame, in turn (about 3 ms on a laptop's RTX 3050)
+const GI_SETTLE = 48L;               // updates of every probe when they are made, to settle them
+const GI_KEEP = 0.95f;               // how much of what a probe held an update keeps (less, where the light changed a lot)
+
+// The voxels and the probes laid over a scene.
+struct GiGrid
+{
+    var origin: Vec3;           // the voxels' corner
+    var voxel: float32;         // how wide one is
+    var voxels: Vec3i;          // how many along x, y and z
+    var probeOrigin: Vec3;      // where the first probe is
+    var spacing: float32;       // how far apart probes are
+    var probes: Vec3i;          // how many along x, y and z
+    var columns: int64;         // probes in a row of the atlases
+
+    def voxelCount() -> int64 { return voxels.x * voxels.y * voxels.z; }
+    def probeCount() -> int64 { return probes.x * probes.y * probes.z; }
+    def rows() -> int64 { return (probeCount() + columns - 1L) / columns; }
+}
+
+struct Vec3i { var x: int64; var y: int64; var z: int64; }
+
+// The grid for a scene within `bounds`: about `probes` probes, at least four voxels apart, centered on the bounds,
+// the outermost on them or just past them; and voxels over the bounds and every probe, as fine as `mostVoxels` of
+// them allow (and no more than GI_LONGEST along a side), with a voxel to spare round them. (A probe outside the voxels
+// is placed blind: with no field round it, it is neither moved off a surface nor known to be near one or inside one.)
+def giGrid(bounds: AABB, mostVoxels: int64 = GI_MOST_VOXELS, probes: int64 = GI_PROBES) -> GiGrid
+{
+    let size = bounds.size();
+    let volume = maxf(size.x, 1e-3f) * maxf(size.y, 1e-3f) * maxf(size.z, 1e-3f);
+    var out: GiGrid;
+    let spacing = maxf(cbrtf(volume / probes as float32), voxelFor(size, mostVoxels) * 4.0f);
+    out.spacing = spacing;
+    out.probes = Vec3i{maxi(ceilf(size.x / spacing) as int64 + 1L, 2L), maxi(ceilf(size.y / spacing) as int64 + 1L, 2L),
+                       maxi(ceilf(size.z / spacing) as int64 + 1L, 2L)};
+    let span = Vec3{(out.probes.x - 1L) as float32, (out.probes.y - 1L) as float32, (out.probes.z - 1L) as float32} * spacing;
+    out.probeOrigin = bounds.center() - span * 0.5f;
+    out.columns = ceilf(sqrtf(out.probeCount() as float32)) as int64;
+    let lo = Vec3{minf(bounds.lo.x, out.probeOrigin.x), minf(bounds.lo.y, out.probeOrigin.y), minf(bounds.lo.z, out.probeOrigin.z)};
+    let last = out.probeOrigin + span;
+    let hi = Vec3{maxf(bounds.hi.x, last.x), maxf(bounds.hi.y, last.y), maxf(bounds.hi.z, last.z)};
+    let reach = hi - lo;
+    var voxel = voxelFor(reach, mostVoxels);
+    // (rounding up and the spare voxels can take it past the budget: a little coarser until it fits)
+    for (tries in Range(20L))
+    {
+        out.voxels = Vec3i{ceilf(reach.x / voxel) as int64 + 2L, ceilf(reach.y / voxel) as int64 + 2L,
+                           ceilf(reach.z / voxel) as int64 + 2L};
+        if (out.voxelCount() <= mostVoxels) { break; }
+        voxel *= 1.03f;
+    }
+    out.voxel = voxel;
+    out.origin = lo - Vec3{voxel, voxel, voxel};
+    return out;
+}
+
+// How wide voxels are that fill a box of `size` with `mostVoxels` of them, or fewer (no more than GI_LONGEST along a
+// side).
+def voxelFor(size: Vec3, mostVoxels: int64) -> float32
+{
+    let longest = maxf(size.x, maxf(size.y, size.z));
+    let volume = maxf(size.x, 1e-3f) * maxf(size.y, 1e-3f) * maxf(size.z, 1e-3f);
+    return maxf(cbrtf(volume / (mostVoxels as float32 * 0.9f)), longest / (GI_LONGEST - 3L) as float32);
+}
+
+def maxi(a: int64, b: int64) -> int64 { return a > b ? a : b; }
+def mini(a: int64, b: int64) -> int64 { return a < b ? a : b; }
+def cbrtf(x: float32) -> float32 { return powf(x, 1.0f / 3.0f); }
+def ceilf(x: float32) -> float32 { return ceil(x as float64) as float32; }
+
+// Every voxelizing dispatch's push constants (gi_voxelize.comp's).
+struct VoxelizeConstants
+{
+    var world: Mat4;
+    var vertices: uint64;       // the mesh's vertices and indices, by address
+    var indices: uint64;
+    var grid: Vec4;             // the voxels' corner, and a voxel's width
+    var dims: Vec4;             // how many voxels along x, y and z; how many triangles
+    var material: Vec4;         // uv scale; 1 if its albedo's alpha cuts it out; the pass (0 or 1); the albedo's width
+}
+
+// The flood's push constants (gi_flood.comp's).
+struct FloodConstants
+{
+    var dims: Vec4;             // how many voxels along x, y and z; a voxel's width
+    var step: Vec4;             // how far a pass looks (x); 0 to read the first seeds and write the second, 1 the other way (y)
+}
+
+// The passes of the flood over a volume whose longest side is `longest` voxels: each how far it looks, and which way
+// it goes between the two volumes of seeds (FloodConstants.step), from about half the side down to 1, and 1 once more
+// (which mends most of the mistakes jump flooding makes); and whether the last left its seeds in the first volume.
+def floodSteps(longest: int64) -> (List<Vec4>, bool)
+{
+    var k = 1L;
+    while (k * 4L <= longest) { k *= 2L; }
+    var steps: List<Vec4>;
+    var fromFirst = true;
+    while (k >= 1L)
+    {
+        steps.append(Vec4{k as float32, fromFirst ? 0.0f : 1.0f, 0.0f, 0.0f});
+        fromFirst = !fromFirst;
+        k /= 2L;
+    }
+    steps.append(Vec4{1.0f, fromFirst ? 0.0f : 1.0f, 0.0f, 0.0f});
+    return (steps, !fromFirst);
+}
+
+// How far a surface is moved off itself before its probes are sought (gi.glsl's giBias): along its normal (x) and
+// toward the eye (y), enough to clear its own voxels and the probes' noise; and the farthest a probe's distances
+// count (z), past the farthest of the 8 probes round any point.
+def giBiases(g: const GiGrid&) -> Vec4
+{
+    return Vec4{maxf(g.spacing * 0.1f, g.voxel * 1.5f), g.spacing * 0.15f, g.spacing * 2.6f, 0.0f};
+}
+
+test "a scene's grid holds it, within the voxel budget, with about as many probes as asked"
+{
+    let bounds = AABB{Vec3{-64.4f, -4.5f, -39.6f}, Vec3{68.8f, 51.2f, 42.3f}};     // Sponza's
+    let g = giGrid(bounds);
+    expect(g.voxelCount() <= GI_MOST_VOXELS);
+    expect(g.voxelCount() > GI_MOST_VOXELS / 2L);
+    let far = g.origin + Vec3{g.voxels.x as float32, g.voxels.y as float32, g.voxels.z as float32} * g.voxel;
+    expect(g.origin.x < bounds.lo.x && g.origin.y < bounds.lo.y && g.origin.z < bounds.lo.z);
+    expect(far.x > bounds.hi.x && far.y > bounds.hi.y && far.z > bounds.hi.z);
+    expect(g.probeCount() > GI_PROBES / 2L && g.probeCount() < GI_PROBES * 2L);
+    let last = g.probeOrigin + Vec3{(g.probes.x - 1L) as float32, (g.probes.y - 1L) as float32, (g.probes.z - 1L) as float32} * g.spacing;
+    expect(g.probeOrigin.x <= bounds.lo.x && g.probeOrigin.y <= bounds.lo.y && g.probeOrigin.z <= bounds.lo.z);
+    expect(last.x >= bounds.hi.x && last.y >= bounds.hi.y && last.z >= bounds.hi.z);
+    // every probe in the voxels, with a voxel to spare
+    expect(g.origin.x < g.probeOrigin.x && g.origin.y < g.probeOrigin.y && g.origin.z < g.probeOrigin.z);
+    expect(far.x > last.x + g.voxel * 0.5f && far.y > last.y + g.voxel * 0.5f && far.z > last.z + g.voxel * 0.5f);
+    expect(g.spacing >= g.voxel * 4.0f);
+    expect(g.columns * g.rows() >= g.probeCount());
+    // a long thin scene keeps to the most along a side
+    let thin = giGrid(AABB{Vec3{0.0f, 0.0f, 0.0f}, Vec3{5000.0f, 1.0f, 1.0f}});
+    expect(thin.voxels.x <= GI_LONGEST && thin.voxelCount() <= GI_MOST_VOXELS);
+    // and a low one (the gallery's: its probes reach past the roof and under the floor) has its probes in the voxels
+    let low = giGrid(AABB{Vec3{-25.0f, -0.4f, -19.4f}, Vec3{25.0f, 7.9f, 7.0f}});
+    let top = low.probeOrigin.y + (low.probes.y - 1L) as float32 * low.spacing;
+    expect(low.origin.y < low.probeOrigin.y && low.origin.y + low.voxels.y as float32 * low.voxel > top);
+}
+
+test "the voxelizing push constants fit in the 128 bytes Vulkan promises"
+{
+    expectEq(sizeof(VoxelizeConstants), 128L);
+}
+
+test "the flood looks from half the volume down to a voxel, and once more a voxel away, back and forth"
+{
+    let (steps, inFirst) = floodSteps(330L);
+    expectEq(steps.len(), 9L);
+    expect(near(steps[0].x, 128.0f) && near(steps[0].y, 0.0f));
+    expect(near(steps[7].x, 1.0f) && near(steps[8].x, 1.0f));
+    for (i in Range(steps.len() - 1L)) { expect(!near(steps[i].y, steps[i + 1L].y)); }
+    // the last pass wrote where the next would read from
+    expectEq(inFirst, near(steps[8].y, 1.0f));
+    let (few, _) = floodSteps(3L);
+    expectEq(few.len(), 2L);
+}

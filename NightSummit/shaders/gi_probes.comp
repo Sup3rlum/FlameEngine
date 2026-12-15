@@ -1,0 +1,51 @@
+#version 460
+// Placing global illumination's probes (flame::gi), once, when the scene's distance field is made: each probe is
+// moved off the grid, away from surfaces it is nearer than a quarter of the grid's spacing to (up the field's
+// gradient, at most nearly halfway to the next probe), then switched off if it is inside something: if a quarter or
+// more of 64 rays meet the backs of surfaces (Majercik et al.'s probe classification); or if nothing is near enough
+// for any surface to read it: a surface reads the 8 probes round it, so one with no surface within the diagonal of
+// the grid's cells is never read, and needn't be traced. The two are told apart (w 0.25 and 0), as giIrradianceAt
+// leaves to the sky only what a probe in the open would have lit.
+#include "common.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D probes;
+
+float fieldAt(vec3 p) { return textureLod(giField, giVolumeUvw(p), 0.0).a; }
+
+void main()
+{
+    int i = int(gl_GlobalInvocationID.x);
+    ivec3 counts = ivec3(draw.frame.giCounts.xyz);
+    if (i >= counts.x * counts.y * counts.z) { return; }
+    ivec3 c = giProbeCoord(i);
+    float spacing = draw.frame.giProbes.w;
+    float voxel = draw.frame.giVolume.w;
+    vec3 home = draw.frame.giProbes.xyz + vec3(c) * spacing;
+    vec3 p = home;
+    float clearance = max(spacing * 0.25, voxel * 3.0);
+    for (int k = 0; k < 24; k++)
+    {
+        if (!giInVolume(giVolumeUvw(p))) { break; }
+        float d = fieldAt(p);
+        if (d >= clearance) { break; }
+        vec3 g = vec3(fieldAt(p + vec3(voxel, 0.0, 0.0)) - fieldAt(p - vec3(voxel, 0.0, 0.0)),
+                      fieldAt(p + vec3(0.0, voxel, 0.0)) - fieldAt(p - vec3(0.0, voxel, 0.0)),
+                      fieldAt(p + vec3(0.0, 0.0, voxel)) - fieldAt(p - vec3(0.0, 0.0, voxel)));
+        if (dot(g, g) < 1e-12) { break; }
+        p += normalize(g) * min(clearance - d + voxel * 0.25, spacing * 0.1);
+        p = clamp(p, home - spacing * 0.45, home + spacing * 0.45);
+    }
+    const int RAYS = 64;
+    int backs = 0;
+    for (int r = 0; r < RAYS; r++)
+    {
+        vec3 dir = sphericalFibonacci(float(r), float(RAYS));
+        float t = giTrace(p, dir, 1e9);
+        if (t >= 0.0 && dot(giHitNormal(p + dir * t, dir), dir) > 0.0) { backs++; }
+    }
+    bool inside = backs * 4 >= RAYS;
+    bool read = !giInVolume(giVolumeUvw(p)) || fieldAt(p) < spacing * 1.8;
+    imageStore(probes, c, vec4(p - home, inside ? 0.25 : read ? 1.0 : 0.0));
+}

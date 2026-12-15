@@ -1,12 +1,14 @@
 // fetch.ns - downloads the models and textures of the showcase's alley, cove and Seoul lane from Poly Haven
-// (polyhaven.com; every asset there is CC0, free to use for anything), and Seoul's passers-by (Quaternius' characters,
-// from Poly Pizza, poly.pizza) into assets/, where the showcase finds them:
-//     nsc fetch.ns --run              all three scenes' (about 1 GB)
-//     nsc fetch.ns --run cove         one scene's: alley (about 200 MB), cove (about 700 MB) or seoul (about 165 MB)
+// (polyhaven.com; every asset there is CC0, free to use for anything), Seoul's passers-by (Quaternius' characters,
+// from Poly Pizza, poly.pizza), and the HDR skies the helmet and the castle are lit by (Poly Haven's too) into
+// assets/, where the showcase finds them:
+//     nsc fetch.ns --run              all of them (about 1 GB)
+//     nsc fetch.ns --run cove         one scene's: alley (about 200 MB), cove (about 700 MB) or seoul (about 165 MB),
+//                                     or skies (about 50 MB)
 // Run it again to finish an interrupted download: files already there at their full size are kept. Each asset gets a
-// folder of its own: assets/<name>/ holds a model's .gltf, .bin and textures/, or a texture set's four maps. Poly
-// Haven's API (api.polyhaven.com/files/<name>) says where each file is; curl fetches them. The characters are one
-// .glb each, in assets/people/.
+// folder of its own: assets/<name>/ holds a model's .gltf, .bin and textures/, a texture set's four maps, or a sky's
+// .hdr. Poly Haven's API (api.polyhaven.com/files/<name>) says where each file is; curl fetches them. The characters
+// are one .glb each, in assets/people/.
 
 import std::io;
 import std::string;
@@ -29,6 +31,7 @@ struct Asset
     var model: bool;
     var url: String;
     var size: int64;
+    var sky: bool;          // an HDR panorama, as a Radiance .hdr
 }
 
 const PIZZA = "https://static.poly.pizza/";
@@ -41,6 +44,12 @@ def person(name: int8*, file: int8*, size: int64) -> Asset
 
 def model(name: int8*, resolution: int8* = "1k") -> Asset { return Asset{String(name), String(resolution), true}; }
 def texture(name: int8*, resolution: int8* = "2k") -> Asset { return Asset{String(name), String(resolution), false}; }
+def sky(name: int8*, resolution: int8* = "4k") -> Asset
+{
+    var a = Asset{String(name), String(resolution), false};
+    a.sky = true;
+    return a;
+}
 
 // What the alley is made of: Poly Haven's "Hidden Alley" collection, a few things from its other sets, and the
 // textures of its ground. The big surfaces (the two facades, the ground) at 2k, the props at 1k.
@@ -108,19 +117,27 @@ def seoul() -> List<Asset>
     ];
 }
 
+// The skies the scenes that have one are lit by (scenes::common's useEnvironment): a park, trees round a car park in
+// the midday sun, for the helmet (Flame's was a forest), and a partly cloudy sky with nothing under it, for the castle
+// (Sponza, an atrium that shows little sky, keeps the computed one, which moves with the time of day).
+def skies() -> List<Asset>
+{
+    return [sky("park_parking"), sky("kloofendal_48d_partly_cloudy_puresky")];
+}
+
 // The assets of the scenes named (all of them, if none is), each once.
 def assets(scenes: const List<String>&) -> Result<List<Asset>>
 {
     var out: List<Asset>;
     var names: List<String>;
-    for (scene in scenes.len() > 0L ? scenes : [String("alley"), String("cove"), String("seoul")])
+    for (scene in scenes.len() > 0L ? scenes : [String("alley"), String("cove"), String("seoul"), String("skies")])
     {
-        if (scene != "alley" && scene != "cove" && scene != "seoul")
+        if (scene != "alley" && scene != "cove" && scene != "seoul" && scene != "skies")
         {
-            eprint(f"fetch: there's no scene called '{scene}' (alley, cove or seoul)");
+            eprint(f"fetch: there's no scene called '{scene}' (alley, cove, seoul or skies)");
             return Error("an unknown scene");
         }
-        for (a in scene == "alley" ? alley() : scene == "cove" ? cove() : seoul())
+        for (a in scene == "alley" ? alley() : scene == "cove" ? cove() : scene == "seoul" ? seoul() : skies())
         {
             if (names.contains(a.name)) { continue; }
             names.append(a.name.copy());
@@ -170,6 +187,17 @@ def filesOf(a: const Asset&, index: const Json&) -> Result<List<(String, String,
 {
     var out: List<(String, String, int64)>;
     let folder = f"assets/{a.name}";
+    if (a.sky)
+    {
+        let entry = index.lookup("hdri");
+        if (entry == null || (*entry).lookup(a.resolution) == null || (*entry)[a.resolution].lookup("hdr") == null)
+        {
+            return Error("no .hdr at that resolution");
+        }
+        let hdr = (*entry)[a.resolution]["hdr"];
+        out.append((f"{folder}/{a.name}_{a.resolution}.hdr", attempt hdr.getString("url"), attempt hdr.getInt64("size")));
+        return out;
+    }
     if (a.model)
     {
         let entry = index.lookup("gltf");

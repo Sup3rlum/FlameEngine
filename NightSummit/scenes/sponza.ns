@@ -1,5 +1,6 @@
-// scenes::sponza - the Sponza atrium (or another of Flame's levels) with the characters, the helmet, and lamps
-// circling them; the level's materials stood in for by its names' words.
+// scenes::sponza - the Sponza atrium (or another of Flame's levels) with the characters, the helmet (dissolving),
+// and lamps circling them; the level's materials stood in for by its names' words (Sponza's own in pale sandstone);
+// global illumination, the sun's light bouncing round the arcades (flame::gi); and a camera that adapts to it.
 
 import std::io;
 import std::string;
@@ -23,10 +24,17 @@ def sponzaViews() -> List<View>
 
 // A level's brushes as props, each with its material. The levels' materials aren't in the repository, and Sponza
 // names only two (brick for everything, grass for its plants), so the brushes that are floors (flat, at the
-// bottom of the level) get tiles: the stand-in materials are made from words in the names.
-def addLevel(scene: Scene&, r: Renderer&, lib: Library&, path: const String&) -> Result<AABB>
+// bottom of the level) get tiles: the stand-in materials are made from words in the names. With `pale`, the
+// brick is pale sandstone and the tiles are paler, as the real Sponza's stone is: in dark red brick, which sends
+// back a quarter of the red light on it and a twentieth of the green and blue, the light bouncing round the
+// arcades (global illumination) was all but gone by the time it reached their vaults.
+def addLevel(scene: Scene&, r: Renderer&, lib: Library&, path: const String&, pale: bool) -> Result<AABB>
 {
     let level = attempt loadLevel(path);
+    let sandstone = Surface{pattern: Pattern::Ashlar, color: srgb(206, 186, 156), accent: srgb(160, 150, 134),
+                            roughness: 0.88f, parallax: 0.025f, repeat: 10L, seed: 5L};
+    let flags = Surface{pattern: Pattern::Tiles, color: srgb(206, 200, 188), accent: srgb(172, 166, 154), roughness: 0.5f,
+                        repeat: 8L, seed: 91L};
     for (i, brush in enumerate(level.brushes))
     {
         let mesh = attempt r.addMesh(brush.mesh);
@@ -35,7 +43,10 @@ def addLevel(scene: Scene&, r: Renderer&, lib: Library&, path: const String&) ->
                     b.size().x * b.size().z > 4.0f;
         var name = brush.material < level.materials.len() ? level.materials[brush.material] : String("brick");
         if (floor) { name = "floor tiles"; }
-        let material = attempt lib.named(r, name);
+        var material = -1L;
+        if (pale && floor) { material = attempt lib.material(r, "pale tiles", flags); }
+        else if (pale && name.lower().contains("brick")) { material = attempt lib.material(r, "sandstone", sandstone); }
+        else { material = attempt lib.named(r, name); }
         scene.world.spawn(Prop{Name{f"brush {i}"}, Transform{}, Model{mesh, material}});
     }
     return level.bounds;
@@ -46,7 +57,7 @@ def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> 
 {
     var scene: Scene;
     var lib: Library;
-    let bounds = attempt addLevel(scene, r, lib, ASSETS + "Maps/" + map + ".flen");
+    let bounds = attempt addLevel(scene, r, lib, ASSETS + "Maps/" + map + ".flen", map == "sponza");
     let floor = bounds.lo.y < 0.0f && bounds.hi.y > 0.0f ? 0.0f : bounds.lo.y;
 
     // characters, along the middle of the atrium, scaled to a person's height in the level's units. (The other
@@ -57,16 +68,19 @@ def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> 
     attempt addCharacter(scene, r, "dummy", attempt lib.named(r, "white"), scaled(Vec3{4.0f, floor, 2.5f}, PI, 1.8f), 1.0f, 0.0f);
     attempt addCharacter(scene, r, "dude", attempt lib.named(r, "rubber"), scaled(Vec3{10.0f, floor, -2.0f}, PI * 0.5f, 0.75f), 1.0f, 0.0f);
 
-    // the helmet on a pedestal, turning; furniture round about
+    // the helmet on a pedestal, turning and dissolving; furniture round about
     attempt addProp(scene, r, lib, "container", attempt lib.named(r, "white"), scaled(Vec3{-22.0f, floor, 0.0f}, 0.0f, 3.0f));
-    attempt addProp(scene, r, lib, "helmet", attempt lib.named(r, "gold"), scaled(Vec3{-22.0f, floor + 4.5f, 0.0f}, 0.0f, 1.4f), 0.6f);
+    attempt addProp(scene, r, lib, "helmet", attempt helmetGold(r, lib), scaled(Vec3{-22.0f, floor + 4.5f, 0.0f}, 0.0f, 1.4f), 0.6f,
+                    true, attempt addDissolve(scene, r));
     attempt addProp(scene, r, lib, "bench", attempt lib.named(r, "wood"), scaled(Vec3{-14.0f, floor, -7.5f}, 0.0f, 1.0f));
     attempt addProp(scene, r, lib, "sofa", attempt lib.named(r, "fabric"), scaled(Vec3{18.0f, floor, 6.5f}, PI, 3.0f));
     attempt addProp(scene, r, lib, "table", attempt lib.named(r, "wood"), scaled(Vec3{24.0f, floor, -6.0f}, 0.4f, 2.0f));
 
-    // the sun, and colored lamps circling the characters and the helmet
+    // the sun, and colored lamps circling the characters and the helmet. (The sun is turned so that round midday it
+    // shines along the atrium, onto its floor, for the light to bounce off it into the arcades; from across the
+    // atrium's narrow opening, it reached the floor at no hour.)
     scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
-    scene.setDaylight(Daylight{hour, radians(72.0f), radians(160.0f)});
+    scene.setDaylight(Daylight{hour, radians(72.0f), radians(49.0f)});
     let colors = [Vec3{1.0f, 0.45f, 0.2f}, Vec3{0.3f, 0.6f, 1.0f}, Vec3{0.4f, 1.0f, 0.5f}, Vec3{1.0f, 0.3f, 0.8f}];
     let bulbs = attempt lib.named(r, "glow");
     let sphere = attempt lib.mesh(r, "sphere");
@@ -84,8 +98,14 @@ def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> 
         scene.world.spawn(Prop{Name{f"bulb {i}"}, scaled(Vec3{}, 0.0f, 0.15f), Model{sphere, bulbs, false}});
     }
     player(scene, view, 300.0f, 15.0f);
+    scene.environment.glow = 1.0f;
     scene.environment.fogStart = 80.0f;
     scene.environment.fogEnd = 400.0f;
+    // the sun's light bouncing round the level (flame::gi), and the camera adapting, as eyes do, between the sunlit
+    // atrium and its arcades, which that light reaches (much less than the open sky's light, which lights everything
+    // without it)
+    attempt r.buildGlobalIllumination(scene);
+    scene.environment.autoExposure = 0.08f;
     return scene;
 }
 

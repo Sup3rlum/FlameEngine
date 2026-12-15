@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 NSC="${NSC:-nsc}"
 if [ "$1" = "test" ]; then
-    for m in math content animation scene materials gltf ltc renderer; do
+    for m in math content animation scene materials gltf ltc environment gi renderer; do
         echo "flame::$m"
         "$NSC" test "flame/$m.ns" -I . -O | tail -1
     done
