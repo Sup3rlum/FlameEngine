@@ -13,6 +13,7 @@ import std::string;
 import std::optional;
 import flame::math;
 import flame::animation;
+import flame::ocean;
 
 // ---- components
 
@@ -116,7 +117,8 @@ struct AreaLight
 // Behaviours (Flame's Behaviour scripts), as data that the scene's systems act on.
 struct Spin { var axis: Vec3 = Vec3{0.0f, 1.0f, 0.0f}; var speed: float32 = 0.5f; }
 struct Orbit { var center: Vec3; var radius: float32 = 3.0f; var speed: float32 = 0.5f; var phase: float32; var height: float32; }
-// A light that wavers like a flame round `base` intensity, by up to `amount` of it, `speed` times as fast as a second.
+// A light that wavers like a flame round `base` intensity, by up to `amount` of it, at about `speed` radians a second.
+// `seed` sets it apart from the others: where in its wavering it starts, and its speed, by up to 15% either way.
 struct Flicker { var base: float32 = 10.0f; var amount: float32 = 0.3f; var speed: float32 = 9.0f; var seed: float32; }
 
 // Walking a route of the scene's (`route`), `along` it, at `speed` (units a second) while the way ahead is clear. A
@@ -238,14 +240,18 @@ struct Environment
                                 // take a second or so to follow one that moves)
     var bloom: float32;         // how much bright light spreads round itself (0: none; 0.05 is a lot)
     var glow: float32;          // how much emission glows round itself, a few pixels off (0: none; 1: as Flame's did)
+    var highlightHue: float32;  // how much of their color what's brighter than the screen can show keeps (0: none, as
+                                // ACES has it, each channel on its own, so that a sunlit floor seen from the shade is
+                                // white whatever the sun's color; 1: all of it, as bright as its brightest channel)
     var map: float32;           // how bright the environment map is (Renderer::setEnvironment), which lights and is
                                 // the sky in place of the colors above (0: none; scenes::common's useEnvironment)
     var mapTurn: float32;       // how far it's turned right round y (radians)
 }
 
 // The time of day, for Scene::setDaylight: the sun rises in the east at 6, stands `peak` radians high in the south at
-// noon and sets in the west at 18. East is +x and south -z, unless `bearing` turns the compass round y.
-struct Daylight { var hour: float32 = 15.0f; var peak: float32 = 1.0f; var bearing: float32; }
+// noon and sets in the west at 18. East is +x and south -z, unless `bearing` turns the compass round y. `warmth`
+// (0 to 1) takes the sun's light by day from nearly white toward the gold of a southern afternoon.
+struct Daylight { var hour: float32 = 15.0f; var peak: float32 = 1.0f; var bearing: float32; var warmth: float32; }
 
 // Where the sun is in the sky: a direction toward it.
 def sunPosition(d: Daylight) -> Vec3
@@ -273,6 +279,7 @@ struct Scene
     var routes: List<Route>;
     var dissolves: List<Dissolve>;
     var environment: Environment;
+    var sea: Sea;               // an open sea's waves (flame::ocean), if it has one (Sea.on: Renderer::buildOcean made them)
     var time: float32;
     var daylight: Daylight;     // as setDaylight last set it
     var ownDaylight: Daylight;  // the daylight it had before an environment map's sun took over (enterMap)
@@ -351,7 +358,7 @@ struct Scene
         }
         for (e in world: has[PointLight mut, Flicker])
         {
-            let a = t * e.speed + e.seed * 17.0f;
+            let a = t * e.speed * (0.85f + 0.3f * fractf(e.seed * 0.618f)) + e.seed * 17.0f;
             let wave = sinf(a) * 0.5f + sinf(a * 2.3f + 1.7f) * 0.3f + sinf(a * 5.1f + 0.4f) * 0.2f;
             e.intensity = e.base * (1.0f + e.amount * wave);
         }
@@ -361,7 +368,8 @@ struct Scene
     }
 
     // Puts the sun (the first directional light) where the time of day has it, and colors it and the sky to match:
-    // white light under a blue sky by day, warmer and dimmer toward sunrise and sunset, with an orange horizon.
+    // white light (or as warm as `d.warmth` has it) under a blue sky by day, warmer and dimmer toward sunrise and
+    // sunset, with an orange horizon.
     def setDaylight(d: Daylight)
     {
         daylight = d;
@@ -372,7 +380,8 @@ struct Scene
         for (e in world: has[DirectionalLight mut])
         {
             e.direction = -toward;
-            e.color = mix3(Vec3{1.0f, 0.95f, 0.88f}, Vec3{1.0f, 0.56f, 0.26f}, warm);
+            let day = mix3(Vec3{1.0f, 0.95f, 0.88f}, Vec3{1.0f, 0.84f, 0.64f}, d.warmth);
+            e.color = mix3(day, Vec3{1.0f, 0.56f, 0.26f}, warm);
             e.intensity = 6.5f * up * (0.5f + 0.5f * smoothstepf(0.0f, 0.5f, height));
             break;
         }
@@ -513,6 +522,22 @@ test "the sun rises in the east, is highest in the south at noon, is low and ora
     scene.setDaylight(Daylight{21.0f});
     for (e in scene.world: has[DirectionalLight]) { expect(e.intensity == 0.0f); }
     expect(scene.environment.skyBrightness < dusk * 0.3f && scene.environment.sky.z > scene.environment.sky.x);
+}
+
+test "a warmer daylight's sun is more golden at midday, and as orange toward evening"
+{
+    var scene: Scene;
+    scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
+    var colors: List<Vec3>;
+    let warmest = 1.0f;
+    for (d in [Daylight{13.0f, 1.2f}, Daylight{13.0f, 1.2f, 0.0f, warmest}, Daylight{18.0f, 1.2f},
+               Daylight{18.0f, 1.2f, 0.0f, warmest}])
+    {
+        scene.setDaylight(d);
+        for (e in scene.world: has[DirectionalLight]) { colors.append(e.color); }
+    }
+    expect(colors[1].x == colors[0].x && colors[1].y < colors[0].y - 0.05f && colors[1].z < colors[0].z - 0.15f);
+    expect(nearv(colors[3], colors[2]));
 }
 
 test "looking up tilts the forward direction up"

@@ -14,10 +14,11 @@
 //     along +v, as its levels and generated materials have it);
 //   emission -> emissive.
 // Tangents and bitangents are worked out from the uvs (the files' own, if any, are ignored). Images are read by
-// std::image, which takes JPEG (as Poly Haven's models ship) and PPM, but not yet PNG. The deferred renderer has no
-// transparency, so blended materials are drawn opaque, as glass over the dark inside of what they cover: darker and
-// glossier than their color says. Masked ones (sails, grilles) are drawn whole, without their holes. (Their alpha is
-// lost anyway when, as Poly Haven's are, their images are JPEGs.)
+// std::image: JPEG (as Poly Haven's models ship), PNG and PPM. The deferred renderer has no transparency, so blended
+// materials are drawn opaque, as glass over the dark inside of what they cover: darker and glossier than their color
+// says. Masked ones are cut out where their color image's alpha is under half (Sponza's leaves and chains); a JPEG
+// has none, so Poly Haven's (sails, grilles) are drawn whole, but for its plants, whose alpha is an image of its own
+// (alphaBeside).
 //
 // A skinned vertex is placed by its joints' transforms times their inverse bind matrices, which take the mesh's
 // space into each joint's. So the vertices are kept in their mesh's space, and the transforms of the nodes above the
@@ -57,6 +58,7 @@ struct MaterialSource
     var roughness: float32 = 1.0f;
     var emission: Vec3;
     var blend: bool;                      // alphaMode BLEND (glass), drawn opaque as glass
+    var masked: bool;                     // alphaMode MASK: cut out where the color image's alpha is under half
     var alpha: String;                    // where the surface is (white) and isn't (black), "" for everywhere: leaves
                                           // cut out of the cards they're drawn on
 }
@@ -552,6 +554,7 @@ def sourceOf(l: const Loading&, m: const GltfMaterial&) -> MaterialSource
     out.emissive = imageOf(m.emissiveTexture);
     out.emission = xyz(numbers(m.emissiveFactor.valueOr([]), 3L, Vec4{}));
     out.blend = m.alphaMode.valueOr("OPAQUE") == "BLEND";
+    out.masked = m.alphaMode.valueOr("OPAQUE") == "MASK";
     out.alpha = alphaBeside(out.color);
     return out;
 }
@@ -576,20 +579,21 @@ def alphaBeside(color: const String&) -> String
 
 // ---- materials
 
-// An image file as a map (RGB, alpha 255).
-def readMap(file: const String&) -> Result<Map>
+// An image file as a map: RGB, alpha 255; or, `withAlpha`, the image's own alpha (a PNG's; 255 for a JPEG).
+def readMap(file: const String&, withAlpha: bool = false) -> Result<Map>
 {
-    let img = attempt image::read(file) else "reading a texture";
+    let img = withAlpha ? attempt image::readRgba(file) else "reading a texture" :
+                          attempt image::read(file) else "reading a texture";
     let h = img.dim(0);
     let w = img.dim(1);
+    let channels = img.dim(2);
     var out = Map{w, h};
     out.texels = List<uint8>::filled(255 as uint8, w * h * 4L);
     let src = img.flat().data;
+    let dst = out.texels.address();
     for (i in Range(w * h))
     {
-        out.texels.address()[i * 4L] = src[i * 3L];
-        out.texels.address()[i * 4L + 1L] = src[i * 3L + 1L];
-        out.texels.address()[i * 4L + 2L] = src[i * 3L + 2L];
+        for (c in Range(channels)) { dst[i * 4L + c] = src[i * channels + c]; }
     }
     return out;
 }
@@ -603,26 +607,40 @@ def channelAt(m: const Map&, x: int64, y: int64, width: int64, height: int64, ch
     return m.texels[(sy * m.width + sx) * 4L + channel];
 }
 
-// Puts `coverage` (its red) into the albedo's alpha, and the average color of what it covers into what it doesn't,
-// so that the mipmaps, which mix the two, don't darken the leaves' edges toward the black around them.
+// Puts `coverage` (its red) into the albedo's alpha (see coverHoles).
 def cutOut(albedo: Map&, coverage: const Map&)
+{
+    let w = albedo.width;
+    let h = albedo.height;
+    for (y in Range(h))
+    {
+        for (x in Range(w)) { albedo.texels[(y * w + x) * 4L + 3L] = channelAt(coverage, x, y, w, h, 0L); }
+    }
+    coverHoles(albedo);
+}
+
+// Whether a map's alpha leaves any of it out (under half).
+def hasHoles(m: const Map&) -> bool
+{
+    for (i in Range(m.width * m.height)) { if (m.texels[i * 4L + 3L] < 128 as uint8) { return true; } }
+    return false;
+}
+
+// Puts the average color of what the albedo's alpha covers into what it doesn't, so that the mipmaps, which mix the
+// two, don't darken the leaves' edges toward the black (or whatever color) around them.
+def coverHoles(albedo: Map&)
 {
     let w = albedo.width;
     let h = albedo.height;
     var sum = Vec3{};
     var covered = 0L;
-    for (y in Range(h))
+    for (i in Range(w * h))
     {
-        for (x in Range(w))
+        let at = i * 4L;
+        if (albedo.texels[at + 3L] >= 128 as uint8)
         {
-            let at = (y * w + x) * 4L;
-            let a = channelAt(coverage, x, y, w, h, 0L);
-            albedo.texels[at + 3L] = a;
-            if (a >= 128 as uint8)
-            {
-                sum = sum + Vec3{albedo.texels[at] as float32, albedo.texels[at + 1L] as float32, albedo.texels[at + 2L] as float32};
-                covered++;
-            }
+            sum = sum + Vec3{albedo.texels[at] as float32, albedo.texels[at + 1L] as float32, albedo.texels[at + 2L] as float32};
+            covered++;
         }
     }
     if (covered == 0L) { return; }
@@ -673,15 +691,22 @@ def loadMaterial(s: const MaterialSource&) -> Result<MaterialImage>
     let factor = xyz(s.colorFactor);
     // glass over a dark inside: a tenth as bright, five times as smooth
     let seenThrough = s.blend ? 0.1f : 1.0f;
+    // (a masked material's own alpha, unless an image of its own beside it gives it)
+    let ownAlpha = s.masked && s.alpha.len() == 0L;
     if (s.color.len() > 0L)
     {
-        out.albedo = attempt readMap(s.color);
+        out.albedo = attempt readMap(s.color, ownAlpha);
         tint(out.albedo, factor * seenThrough);
     }
     else { out.albedo = flat(factor * seenThrough); }
     if (s.alpha.len() > 0L)
     {
         cutOut(out.albedo, attempt readMap(s.alpha));
+        out.cutout = true;
+    }
+    else if (ownAlpha && hasHoles(out.albedo))
+    {
+        coverHoles(out.albedo);
         out.cutout = true;
     }
     if (s.normal.len() > 0L)
@@ -1231,6 +1256,33 @@ test "a glTF material's factors and maps become the engine's four maps"
     expect(near(image.detail.texels[1], 100) && image.detail.texels[2] == 0 as uint8);   // roughness halved, no metal
     expect(near(image.detail.texels[3], 180));                             // occlusion, from the same image's red
     expect(image.emissive.width == 1L && image.emissive.texels[0] == 255 as uint8 && image.emission == 1.0f);
+}
+
+test "a masked material is cut out by its color image's own alpha, a PNG's"
+{
+    // 8 by 4 texels: red, its left half left out (alpha 0) and its right half there (alpha 200)
+    let dir = path::join(fs::tempDir(), "flame_mask_test");
+    expect(fs::makeDirs(dir).isOk());
+    var img = nd::zeros<uint8>(4L, 8L, 4L);
+    for (y in Range(4L)) { for (x in Range(8L)) {
+        img[y, x, 0L] = (x < 4L ? 40 : 220) as uint8;
+        img[y, x, 3L] = (x < 4L ? 0 : 200) as uint8;
+    } }
+    let file = path::join(dir, "chain.png");
+    expect(image::writePng(file, img.view()).isOk());
+    let image = loadMaterial(MaterialSource{name: String("chain"), color: file.copy(), masked: true}).valueOr(MaterialImage{});
+    expect(image.cutout);
+    expect(image.albedo.texels[3] == 0 as uint8 && image.albedo.texels[7L * 4L + 3L] == 200 as uint8);
+    expect(image.albedo.texels[0] == 220 as uint8);      // what's left out takes the color of what's there
+    // not masked: drawn whole; masked, but with no holes in it (no alpha under half): drawn whole too
+    expect(!loadMaterial(MaterialSource{name: String("chain"), color: file.copy()}).valueOr(MaterialImage{}).cutout);
+    for (y in Range(4L)) { for (x in Range(8L)) { img[y, x, 3L] = 128 as uint8; } }
+    expect(image::writePng(file, img.view()).isOk());
+    expect(!loadMaterial(MaterialSource{name: String("chain"), color: file.copy(), masked: true}).valueOr(MaterialImage{}).cutout);
+    // nor is a JPEG, which has no alpha
+    expect(!loadMaterial(MaterialSource{name: String("sail"), color: String("flame/testdata/quad_color.jpg"),
+                                        masked: true}).valueOr(MaterialImage{}).cutout);
+    expect(fs::removeAll(dir).isOk());
 }
 
 test "a plant's alpha map, beside its color image, cuts its leaves out of their cards"

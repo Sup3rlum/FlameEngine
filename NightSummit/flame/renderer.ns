@@ -30,6 +30,7 @@ import flame::rhi;
 import flame::ltc;
 import flame::environment;
 import flame::gi;
+import flame::ocean;
 
 const CASCADES = 4L;
 const SHADOW_SIZE = 2048u;
@@ -74,7 +75,7 @@ struct FrameData
     var dirLights: GpuDirLight[4];
     var pointLights: GpuPointLight[64];
     var spotLights: GpuSpotLight[8];
-    var extra: Vec4;            // area lights, bloom's strength, glow's strength; then unused
+    var extra: Vec4;            // area lights, bloom's strength, glow's strength, highlights' hue kept
     var areaLights: GpuAreaLight[64];
     var dissolves: GpuDissolve[8];
     var environment: Vec4;      // the environment map's brightness (0: none), how far it's turned right round y
@@ -226,6 +227,10 @@ struct Passes
     var giIrradiance: Pipeline;
     var giDepth: Pipeline;
     var meter: Pipeline;                    // automatic exposure: metering the lit image, and adapting
+    var oceanEvolve: Pipeline;              // the ocean (flame::ocean): its waves at this moment,
+    var oceanFft: Pipeline;                 // the inverse FFTs taking them back to its tiles,
+    var oceanAssemble: Pipeline;            // what its surface samples, from them,
+    var ocean: Pipeline;                    // and its surface, into the G-buffer
 }
 
 struct Samplers
@@ -249,6 +254,16 @@ struct GiResources
     var rays: Texture;          // an update's rays: GI_RAYS a row, a row a probe
     var next: int64;            // the first probe the next update traces
     var updates: int64;         // updates run
+}
+
+// The ocean's images (flame::ocean, Renderer::buildOcean). Those the passes update stay in General layout.
+struct OceanResources
+{
+    var spectrum: Texture;          // the waves at the start (oceanSpectrum's), the cascades one under another
+    var fields: Texture;            // their spectra at this moment, then (after the FFTs) the fields: two layers a cascade
+    var displacements: Texture;     // a layer a cascade, with mip levels; and (layerViews' last) a view of every
+    var slopes: Texture;            // layer's first level, for the passes to store to
+    var shore: Texture;             // the shore's grid (Shore.texels)
 }
 
 // A mesh to voxelize (buildGlobalIllumination): its material's set, and its constants.
@@ -328,6 +343,16 @@ struct Renderer
     var meterSet: Descriptors;              // automatic exposure: the lit image, and the exposure (meter.comp)
     var exposure: Texture;                  // the exposure it has adapted to, a texel in General layout (0: none yet)
     var exposureTime: float32 = -1.0f;      // the scene's time at the last frame, to adapt over (-1: none)
+    var cameraReach: float32;               // how far the camera sees, this frame (its far plane)
+    var oceanSet: Descriptors;              // the ocean (flame::ocean): what its surface reads (ocean.vert, .frag),
+    var oceanStore: Descriptors;            // and what updating its waves reads and writes
+    var ocean: OceanResources;
+    var oceanBuilt: bool;                   // whether a sea's waves are made (buildOcean)
+    var wavesOn: bool = true;               // whether they move the water (or it lies still)
+    var oceanBuffers: List<vulkan::Buffer>; // each slot's OceanData
+    var oceanAddress: uint64;               // this frame's
+    var oceanIndices: vulkan::Buffer;       // the surface's grid's triangles (flame::ocean's oceanGrid)
+    var oceanRings: int64;                  // how many of its rings this frame draws
 
     // ---- assets
 
@@ -461,6 +486,7 @@ struct Renderer
         lightingSet.write(0L, 9u, targets.glowDown.view, samplers.linear);
         glowSet.write(0L, 0u, targets.emissive.view, samplers.linear);
         glowSet.write(1L, 0u, targets.glowAcross.view, samplers.linear);
+        for (i in Range(2L)) { glowSet.write(i, 1u, targets.depth.view, samplers.nearest); }
         reflectionsSet.write(0L, 0u, targets.hdr.view, samplers.linear);
         reflectionsSet.write(0L, 1u, targets.depth.view, samplers.nearest);
         reflectionsSet.write(0L, 2u, targets.normal.view, samplers.nearest);
@@ -501,6 +527,7 @@ struct Renderer
         let jointAddress = jointBuffers[slot].address();
         let jointOffsets = stageJoints(scene, slot);
         if (giBuilt && giOn) { updateGlobalIllumination(cmd, frameAddress); }
+        if (oceanBuilt && scene.sea.on) { updateOcean(cmd, scene, slot, frameAddress); }
 
         if (shadowsOn) { renderShadows(cmd, scene, frameAddress, jointAddress, jointOffsets); }
         else
@@ -583,7 +610,9 @@ struct Renderer
 
     // Emission's glow (Flame's BlurRenderer, over its emissive target): the G-buffer's emission, halved and blurred
     // across, then down (glow.frag), for the lighting pass to add round whatever glows. Its steps are two pixels at
-    // 720 rows: as much of the screen at any size. Without it, the glow is cleared, for the lighting to read nothing.
+    // 720 rows: as much of the screen at any size; each is read at as many points as it's texels long (the emission's
+    // across, half as many down the halved glow), and across, what's far off fades (from the depth). Without it, the
+    // glow is cleared, for the lighting to read nothing.
     def renderGlow(cmd: vulkan::CommandBuffer&, on: bool, frame: uint64)
     {
         if (!on)
@@ -596,9 +625,9 @@ struct Renderer
         }
         let step = targets.extent.height as float32 / 360.0f;
         levelPass(cmd, passes.glow, glowSet.sets[0], targets.glowAcross, frame,
-                  Vec4{step / targets.extent.width as float32, 0.0f, 0.0f, 0.0f});
+                  Vec4{step / targets.extent.width as float32, 0.0f, ceilf(step), 1.0f});
         levelPass(cmd, passes.glow, glowSet.sets[1], targets.glowDown, frame,
-                  Vec4{0.0f, step / targets.extent.height as float32, 0.0f, 0.0f});
+                  Vec4{0.0f, step / targets.extent.height as float32, ceilf(step / 2.0f), 0.0f});
     }
 
     // ---- the environment map
@@ -906,6 +935,118 @@ struct Renderer
         giSet.write(0L, 4u, gi.normals.view, samplers.nearest, general);
     }
 
+    // ---- the ocean (flame::ocean)
+
+    // Makes `sea`'s waves: its spectrum, and the images its passes update each frame and its surface reads.
+    def buildOcean(sea: const Sea&) -> Result<void>
+    {
+        device.waitIdle();
+        let n = OCEAN_SIZE as uint32;
+        let cascades = OCEAN_CASCADES as uint32;
+        let wide = vk::Format::R32G32B32A32Sfloat;
+        let half = vk::Format::R16G16B16A16Sfloat;
+        var made: OceanResources;
+        made.spectrum = attempt uploadTexture(device, n, n * cascades, wide, bytesOf(oceanSpectrum(sea)), false);
+        made.fields = attempt texture(device, n, n, wide, vk::ImageUsageFlags::Storage, 1u, 2u * cascades);
+        let mips = mipCount(n, n);
+        let usage = vk::ImageUsageFlags::Storage | vk::ImageUsageFlags::Sampled | vk::ImageUsageFlags::TransferSrc |
+                    vk::ImageUsageFlags::TransferDst;
+        made.displacements = attempt texture(device, n, n, half, usage, mips, cascades);
+        made.slopes = attempt texture(device, n, n, half, usage, mips, cascades);
+        let first = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, cascades};
+        let d = device.raw();
+        made.displacements.layerViews.append(attempt makeView(d, made.displacements.image, half, vk::ImageViewType::Type2DArray, first));
+        made.slopes.layerViews.append(attempt makeView(d, made.slopes.image, half, vk::ImageViewType::Type2DArray, first));
+        let shore = &sea.shore;
+        let open = shore.isOpen();
+        made.shore = attempt uploadTexture(device, open ? 1u : shore.width as uint32, open ? 1u : shore.height as uint32, wide,
+                                           bytesOf(shore.texels()), false);
+        if (oceanIndices.raw.isNull()) { oceanIndices = attempt device.upload<uint32>(oceanGrid(), vk::BufferUsageFlags::IndexBuffer); }
+        let fields = made.fields.image;
+        let kept = [made.displacements.image, made.slopes.image];
+        attempt device.run((cmd) => {
+            transition(cmd, fields, vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, 1u, 0u, 2u * cascades},
+                       vk::ImageLayout::Undefined, vk::ImageLayout::General);
+            let whole = vk::ImageSubresourceRange{vk::ImageAspectFlags::Color, 0u, mips, 0u, cascades};
+            var zero: vk::ClearColorValue;
+            for (image in kept)
+            {
+                transition(cmd, image, whole, vk::ImageLayout::Undefined, vk::ImageLayout::General);
+                vk::cmdClearColorImage(cmd.raw, image, vk::ImageLayout::General, &zero, 1u, &whole);
+            }
+        });
+        ocean = take(made);
+        oceanBuilt = true;
+        let general = vk::ImageLayout::General;
+        oceanStore.write(0L, 0u, ocean.spectrum.view, samplers.nearest);
+        oceanStore.writeStorage(0L, 1u, ocean.fields.view);
+        oceanStore.writeStorage(0L, 2u, ocean.displacements.layerViews[cascades as int64]);
+        oceanStore.writeStorage(0L, 3u, ocean.slopes.layerViews[cascades as int64]);
+        oceanSet.write(0L, 0u, ocean.displacements.view, samplers.material, general);
+        oceanSet.write(0L, 1u, ocean.slopes.view, samplers.material, general);
+        oceanSet.write(0L, 2u, ocean.shore.view, samplers.linear);
+        return;
+    }
+
+    // The sea at this moment: what its shaders read about it (this slot's OceanData), and, if its waves move, them
+    // turned on (ocean_evolve.comp), taken back to the tiles by inverse FFTs along the rows, then down the columns
+    // (ocean_fft.comp), into the displacement and the slopes (ocean_assemble.comp), and those halved into their mip
+    // levels.
+    def updateOcean(cmd: vulkan::CommandBuffer&, scene: const Scene&, slot: int64, frame: uint64)
+    {
+        let sea = &scene.sea;
+        let above = maxf(cameraAt.y - sea.level, 1.0f);
+        oceanRings = ringsFor(above, cameraReach);
+        let shore = &sea.shore;
+        let open = shore.isOpen();
+        var data = OceanData{
+            vec4(sea.patches, sea.choppiness),
+            Vec4{oceanRings as float32, oceanStep(), above, OCEAN_SEGMENTS as float32},
+            Vec4{cameraAt.x, cameraAt.z, sea.level, oceanTime(scene.time)},
+            Vec4{shore.corner.x, shore.corner.y, open ? 0.0f : shore.width as float32 * shore.cell,
+                 open ? 0.0f : shore.height as float32 * shore.cell},
+            vec4(sea.deep, sea.foam), vec4(sea.shallow, sea.clarity), vec4(sea.scatter, sea.shoreFoam)};
+        oceanBuffers[slot].put<OceanData>(data);
+        oceanAddress = oceanBuffers[slot].address();
+        if (!wavesOn) { return; }
+        let n = OCEAN_SIZE as uint32;
+        let cascades = OCEAN_CASCADES as uint32;
+        let set = oceanStore.sets[0];
+        computeBarrier(cmd);    // (after the last frame's surface read the images)
+        bind(cmd, passes.oceanEvolve);
+        bindSet(cmd, passes.oceanEvolve, set);
+        push<OceanConstants>(cmd, passes.oceanEvolve, OceanConstants{frame, oceanAddress, Vec4{}});
+        cmd.dispatch(n / 16u, n / 16u, cascades);
+        computeBarrier(cmd);
+        bind(cmd, passes.oceanFft);
+        bindSet(cmd, passes.oceanFft, set);
+        for (direction in Range(2L))
+        {
+            push<OceanConstants>(cmd, passes.oceanFft, OceanConstants{frame, oceanAddress, Vec4{direction as float32, 0.0f, 0.0f, 0.0f}});
+            cmd.dispatch(n, 2u * cascades);
+            computeBarrier(cmd);
+        }
+        bind(cmd, passes.oceanAssemble);
+        bindSet(cmd, passes.oceanAssemble, set);
+        push<OceanConstants>(cmd, passes.oceanAssemble, OceanConstants{frame, oceanAddress, Vec4{}});
+        cmd.dispatch(n / 16u, n / 16u, cascades);
+        computeBarrier(cmd);
+        halveInPlace(cmd, ocean.displacements);
+        halveInPlace(cmd, ocean.slopes);
+    }
+
+    // The sea's surface into the G-buffer (rendering into it already).
+    def drawOcean(cmd: vulkan::CommandBuffer&, frame: uint64)
+    {
+        bind(cmd, passes.ocean);
+        bindSet(cmd, passes.ocean, oceanSet.sets[0]);
+        push<OceanConstants>(cmd, passes.ocean, OceanConstants{frame, oceanAddress, Vec4{wavesOn ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f}});
+        cmd.bindIndices(oceanIndices);
+        cmd.drawIndexed((oceanRings * OCEAN_SEGMENTS * 6L) as uint32);
+        stats.draws++;
+        stats.triangles += oceanRings * OCEAN_SEGMENTS * 2L;
+    }
+
     // A screen-wide pass into all of `target` (of any size), left ready to be read.
     def levelPass(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, target: const Texture&, frame: uint64,
                   params: Vec4)
@@ -993,7 +1134,7 @@ struct Renderer
         sortBy(nearest, (a, b) => a.0 < b.0);
         let areas = !rectanglesOn ? 0L : nearest.len() < MAX_AREA_LIGHTS ? nearest.len() : MAX_AREA_LIGHTS;
         for (i in Range(areas)) { f.areaLights[i] = lit[nearest[i].1]; }
-        f.extra = Vec4{areas as float32, bloomOn ? env.bloom : 0.0f, bloomOn ? env.glow : 0.0f, 0.0f};
+        f.extra = Vec4{areas as float32, bloomOn ? env.bloom : 0.0f, bloomOn ? env.glow : 0.0f, env.highlightHue};
         f.environment = Vec4{environmentOn ? env.map : 0.0f, env.mapTurn, 0.0f, 0.0f};
         if (giBuilt)
         {
@@ -1031,6 +1172,7 @@ struct Renderer
         cascadeTexel.clear();
         for (m in matrices) { cascadeTexel.append(texelOf(m)); }
         cameraAt = eye.position;
+        cameraReach = camera.far;
         pixelSpread = 2.0f * tanf(camera.fovY * 0.5f) / targets.extent.height as float32;
         frameBuffers[slot].put<FrameData>(f);
     }
@@ -1219,6 +1361,7 @@ struct Renderer
                 stats.draws++;
             }
         }
+        if (oceanBuilt && scene.sea.on) { drawOcean(cmd, frame); }
         bind(cmd, passes.gbufferSkinned);
         var i = 0L;
         for (e in scene.world: has[Transform, RiggedModel])
@@ -1285,6 +1428,28 @@ def traceProbes(cmd: vulkan::CommandBuffer&, passes: const Passes&, sets: const 
     computeBarrier(cmd);
 }
 
+// Makes a texture's mip levels after the first by halving, each from the one before, every layer, all of it in
+// General layout throughout (as the ocean's images stay); ready to read after.
+def halveInPlace(cmd: vulkan::CommandBuffer&, t: const Texture&)
+{
+    var w = t.width as int32;
+    var h = t.height as int32;
+    for (var level = 1u; level < t.mips; level++)
+    {
+        let nw = w > 1 ? w / 2 : 1;
+        let nh = h > 1 ? h / 2 : 1;
+        var blit = vk::ImageBlit{
+            srcSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, level - 1u, 0u, t.layers},
+            srcOffsets: [vk::Offset3D{0, 0, 0}, vk::Offset3D{w, h, 1}],
+            dstSubresource: vk::ImageSubresourceLayers{vk::ImageAspectFlags::Color, level, 0u, t.layers},
+            dstOffsets: [vk::Offset3D{0, 0, 0}, vk::Offset3D{nw, nh, 1}]};
+        vk::cmdBlitImage(cmd.raw, t.image, vk::ImageLayout::General, t.image, vk::ImageLayout::General, 1u, &blit, vk::Filter::Linear);
+        computeBarrier(cmd);
+        w = nw;
+        h = nh;
+    }
+}
+
 // A screen-wide pass making part of an environment map (Renderer::setEnvironment) into `view`, `extent` big.
 def panoramaPass(cmd: vulkan::CommandBuffer&, p: const Pipeline&, set: vk::DescriptorSet, view: vk::ImageView,
                  extent: vk::Extent2D, params: Vec4)
@@ -1336,7 +1501,8 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
                bloomLayout: vk::DescriptorSetLayout, glowLayout: vk::DescriptorSetLayout,
                environmentLayout: vk::DescriptorSetLayout, sourceLayout: vk::DescriptorSetLayout,
                giLayout: vk::DescriptorSetLayout, giStoreLayout: vk::DescriptorSetLayout,
-               giBuildLayout: vk::DescriptorSetLayout, meterLayout: vk::DescriptorSetLayout) -> Result<Passes>
+               giBuildLayout: vk::DescriptorSetLayout, meterLayout: vk::DescriptorSetLayout,
+               oceanLayout: vk::DescriptorSetLayout, oceanStoreLayout: vk::DescriptorSetLayout) -> Result<Passes>
 {
     let gbufferVert = attempt shader(device, dir, "gbuffer.vert");
     let gbufferSkinnedVert = attempt shader(device, dir, "gbuffer_skinned.vert");
@@ -1369,8 +1535,14 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
     let irradianceComp = attempt shader(device, dir, "gi_irradiance.comp");
     let depthComp = attempt shader(device, dir, "gi_depth.comp");
     let meterComp = attempt shader(device, dir, "meter.comp");
+    let evolveComp = attempt shader(device, dir, "ocean_evolve.comp");
+    let fftComp = attempt shader(device, dir, "ocean_fft.comp");
+    let assembleComp = attempt shader(device, dir, "ocean_assemble.comp");
+    let oceanVert = attempt shader(device, dir, "ocean.vert");
+    let oceanFrag = attempt shader(device, dir, "ocean.frag");
 
     let push = sizeof(DrawConstants) as uint32;
+    let oceanPush = sizeof(OceanConstants) as uint32;
     let gbufferFormats = [vk::Format::R16G16B16A16Sfloat, vk::Format::R8G8B8A8Srgb, vk::Format::R8G8B8A8Unorm,
                           vk::Format::R16G16B16A16Sfloat];
     let staticVertex = sizeof(StaticVertex) as uint32;
@@ -1424,7 +1596,14 @@ def makePasses(device: const vulkan::Device&, dir: const String&, output: vk::Fo
         attempt computePipeline(device, traceComp.raw, push, probePass),
         attempt computePipeline(device, irradianceComp.raw, push, probePass),
         attempt computePipeline(device, depthComp.raw, push, probePass),
-        attempt computePipeline(device, meterComp.raw, push, [meterLayout])};
+        attempt computePipeline(device, meterComp.raw, push, [meterLayout]),
+        attempt computePipeline(device, evolveComp.raw, oceanPush, [oceanStoreLayout]),
+        attempt computePipeline(device, fftComp.raw, oceanPush, [oceanStoreLayout]),
+        attempt computePipeline(device, assembleComp.raw, oceanPush, [oceanStoreLayout]),
+        // (its grid's points are placed by the vertex shader: no vertex buffer)
+        attempt pipeline(device, PipelineDesc{vertex: oceanVert.raw, fragment: oceanFrag.raw, colorFormats: gbufferFormats,
+                                              depthFormat: vk::Format::D32Sfloat, depthCompare: vk::CompareOp::Less,
+                                              pushConstantBytes: oceanPush, setLayouts: [oceanLayout]})};
 }
 
 // A renderer drawing into images of `output` format, `width` by `height` to start with, with the shaders' SPIR-V
@@ -1439,7 +1618,7 @@ def makeRenderer(device: const vulkan::Device&, output: vk::Format, width: uint3
     let reflectionsSet = attempt descriptors(device, 6u);
     let tonemapSet = attempt descriptors(device, 3u);
     let bloomSet = attempt descriptors(device, 2u, (2L * BLOOM_LEVELS - 1L) as uint32);
-    let glowSet = attempt descriptors(device, 1u, 2u);
+    let glowSet = attempt descriptors(device, 2u, 2u);
     let fxaaSet = attempt descriptors(device, 1u);
     var environmentSet = attempt descriptors(device, 3u);
     var environmentSources = attempt descriptors(device, 1u, 2u);
@@ -1447,10 +1626,13 @@ def makeRenderer(device: const vulkan::Device&, output: vk::Format, width: uint3
     var giStore = attempt descriptorsOf(device, List<vk::DescriptorType>::filled(vk::DescriptorType::StorageImage, 4L));
     var giBuild = attempt descriptorsOf(device, List<vk::DescriptorType>::filled(vk::DescriptorType::StorageImage, 6L));
     var meterSet = attempt descriptorsOf(device, [vk::DescriptorType::CombinedImageSampler, vk::DescriptorType::StorageImage]);
+    var oceanSet = attempt descriptors(device, 3u);
+    let storage = vk::DescriptorType::StorageImage;
+    var oceanStore = attempt descriptorsOf(device, [vk::DescriptorType::CombinedImageSampler, storage, storage, storage]);
     let passes = attempt makePasses(device, shaderDir, output, materialSets.layout, ssaoSet.layout, blurSet.layout,
                                     lightingSet.layout, reflectionsSet.layout, tonemapSet.layout, fxaaSet.layout, bloomSet.layout,
                                     glowSet.layout, environmentSet.layout, environmentSources.layout, giSet.layout,
-                                    giStore.layout, giBuild.layout, meterSet.layout);
+                                    giStore.layout, giBuild.layout, meterSet.layout, oceanSet.layout, oceanStore.layout);
     let samplers = Samplers{attempt sampler(device, true, false), attempt sampler(device, false, false),
                             attempt sampler(device, true, true, 8.0f), attempt sampler(device, true, false, 1.0f, true),
                             attempt panoramaSampler(device)};
@@ -1496,6 +1678,14 @@ def makeRenderer(device: const vulkan::Device&, output: vk::Format, width: uint3
     out.giStore = take(giStore);
     out.giBuild = take(giBuild);
     attempt out.placeholdGlobalIllumination();
+    // no sea, until a scene makes one
+    out.oceanSet = take(oceanSet);
+    out.oceanStore = take(oceanStore);
+    for (i in Range(2L))
+    {
+        out.oceanBuffers.append(attempt device.buffer(sizeof(OceanData) as uint64, vk::BufferUsageFlags::ShaderDeviceAddress,
+                                                      vulkan::Memory::Upload));
+    }
     return out;
 }
 

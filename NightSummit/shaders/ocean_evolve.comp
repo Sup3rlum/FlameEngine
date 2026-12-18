@@ -1,0 +1,44 @@
+#version 460
+// The ocean's waves at this moment (flame::ocean), from the spectrum they started from: each wave turned on by its
+// frequency (deep water's, w = sqrt(g k), rounded to a whole number of cycles in PERIOD), h(k, t) = h0(k) e^(-iwt) +
+// conj(h0(-k)) e^(iwt), which goes the way k points; and from it the spectra of the sideways displacement (D = i k/|k|
+// h, which sharpens the crests), the slopes (i k h) and the displacement's derivatives (-k k/|k| h). The inverse FFTs
+// (ocean_fft.comp) take them back to the tile; as each of these fields is real, two go in one complex number, the
+// second times i: Dx and h, Dz and dDx/dz; then dh/dx and dh/dz, dDx/dx and dDz/dz, two layers of `fields` a cascade.
+#include "ocean.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D spectrum;    // h0(k) and conj(h0(-k)): the cascades one under another
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2DArray fields;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int c = int(gl_GlobalInvocationID.z);
+    vec4 s = texelFetch(spectrum, ivec2(p.x, p.y + c * N), 0);
+    // (the FFT's order: from 0 up, then the negative wave numbers)
+    vec2 k = vec2(p.x < N / 2 ? p.x : p.x - N, p.y < N / 2 ? p.y : p.y - N) * (2.0 * PI / push.ocean.patches[c]);
+    float len = length(k);
+    vec4 first = vec4(0.0);
+    vec4 second = vec4(0.0);
+    if (len > 1e-6)
+    {
+        float cycle = 2.0 * PI / PERIOD;
+        float w = max(round(sqrt(GRAVITY * len) / cycle), 1.0) * cycle;
+        float phase = w * push.ocean.center.w;
+        vec2 turn = vec2(cos(phase), -sin(phase));
+        vec2 h = cmul(s.xy, turn) + cmul(s.zw, vec2(turn.x, -turn.y));
+        vec2 ih = timesI(h);
+        vec2 dx = ih * (k.x / len);
+        vec2 dz = ih * (k.y / len);
+        vec2 dxz = -h * (k.x * k.y / len);
+        vec2 hx = ih * k.x;
+        vec2 hz = ih * k.y;
+        vec2 dxx = -h * (k.x * k.x / len);
+        vec2 dzz = -h * (k.y * k.y / len);
+        first = vec4(dx + timesI(h), dz + timesI(dxz));
+        second = vec4(hx + timesI(hz), dxx + timesI(dzz));
+    }
+    imageStore(fields, ivec3(p, 2 * c), first);
+    imageStore(fields, ivec3(p, 2 * c + 1), second);
+}

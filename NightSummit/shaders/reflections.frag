@@ -1,9 +1,15 @@
 #version 460
 // Reflections.frag: screen-space reflections, a pass Flame didn't have. The lighting pass reflects only the sky (see
 // sky.glsl); here, for smooth surfaces, the mirror direction is marched through the depth buffer, and where it meets
-// something on screen, what the lighting pass drew there takes the sky's place; a ray that passes behind something
-// and stays behind it takes what's there (unless it's pieces of a model dissolving, the G-buffer's detail alpha 0,
-// which are thin). Off screen or too far along the ray, the sky stays, faded into gradually.
+// something on screen, what the lighting pass drew there takes the sky's place. Going behind what's drawn isn't
+// meeting it, though: seen from the camera, a ray off a surface farther off goes behind what stands in front of it,
+// which mustn't show in its reflection. The ray meets a surface where it goes no more than THICK behind it: where
+// it went behind something during a step, it's searched for there, and if the depth on screen jumps there, at the
+// edge of something nearer, the ray passes behind that. A ray that goes behind something solid no nearer than where
+// it started, and so into it rather than behind it (a hull, over water), takes what's there if it meets nothing
+// after; one that stays hidden behind something nearer keeps the sky, as one that leaves the screen does (what's
+// there isn't on it). Pieces of a model dissolving (the G-buffer's detail alpha 0) are thin, and the sea's waves (a
+// half) hide nothing past them. Off screen or too far along the ray, the sky stays, faded into gradually.
 #include "common.glsl"
 #include "sky.glsl"
 
@@ -20,7 +26,8 @@ layout(location = 0) out vec4 outColor;
 const int STEPS = 48;
 const int REFINE = 6;
 const float REACH = 90.0;       // how far along the ray to look (world units)
-const float PIECES = 0.05;      // how far behind a piece of something dissolving a ray may pass and still meet it
+const float THICK = 0.3;        // how far behind what's drawn a ray may go and still meet it (how thick it's taken as)
+const float PIECES = 0.05;      // and a piece of something dissolving
 
 vec3 viewPosition(vec2 uv, float depth)
 {
@@ -28,14 +35,19 @@ vec3 viewPosition(vec2 uv, float depth)
     return v.xyz / v.w;
 }
 
-// A view-space point on the screen: its uv, and how far behind what's drawn there it is (negative: in front).
+// A view-space point on the screen: its uv, and how far behind what's drawn there it is (negative: in front). (The
+// depth of what's drawn, by the projection's terms, as it's divided by z: depth = m22 + m32 / z.)
 vec3 behind(vec3 p)
 {
     vec4 clip = draw.frame.projection * vec4(p, 1.0);
     vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
     float depth = textureLod(depthMap, uv, 0.0).r;
-    return vec3(uv, depth >= 1.0 ? -1e9 : p.z - viewPosition(uv, depth).z);
+    mat4 m = draw.frame.projection;
+    return vec3(uv, depth >= 1.0 ? -1e9 : p.z - m[3][2] / (depth - m[2][2]));
 }
+
+// Whether what's drawn at uv is the sea, which hides nothing.
+bool sea(vec2 uv) { return abs(textureLod(detailMap, uv, 0.0).a - 0.5) < 0.25; }
 
 void main()
 {
@@ -55,9 +67,16 @@ void main()
     // march, the steps growing along the ray (from a little off the surface, jittered against banding)
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     vec3 origin = position + normal * (0.02 + 0.002 * position.z);
-    float last = 0.0;
-    float hit = -1.0;
-    float through = -1.0;    // where the ray first went behind something too thick to count as meeting it
+    float before = 0.0;         // the last step's distance along the ray
+    bool wasBehind = false;     // and whether it was behind what's drawn there
+    float hit = -1.0;           // where the ray met something, and a distance before that it hadn't
+    float hitFrom = 0.0;
+    float inside = -1.0;        // where it first went into something solid, and the step before
+    float insideFrom = 0.0;
+    float thick = THICK;
+    // (right by the start, a surface facing the way this one does is this one meeting itself, where it curves or its
+    // normal map tilts it; another, like the floor under a ball's bottom, is met)
+    float near = 0.15 + 0.01 * position.z;
     for (int i = 1; i <= STEPS; i++)
     {
         float f = (float(i) - jitter) / float(STEPS);
@@ -66,32 +85,70 @@ void main()
         if (p.z < draw.frame.params.x) { break; }
         vec3 s = behind(p);
         if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) { break; }
-        float thickness = max(0.3, (t - last) * 2.0);
-        // (pieces of something dissolving are thin, with gaps the ray comes out of: it meets them only passing just
-        // behind them, and doesn't stay behind them; the G-buffer says which they are)
-        bool pieces = false;
-        if (s.z > 0.0 && (s.z < thickness || through < 0.0))
+        // (what's drawn there is looked at only where the ray could meet it, or go into it)
+        bool isBehind = s.z > 0.0;
+        float surface = p.z - s.z;
+        bool close = min(origin.z + ray.z * before, p.z) <= surface + THICK;
+        bool into = inside < 0.0 && t > near && surface >= min(origin.z, p.z) - THICK;
+        float kind = isBehind && (close || into || !wasBehind) ? textureLod(detailMap, s.xy, 0.0).a : 0.5;
+        if (abs(kind - 0.5) >= 0.25)
         {
-            pieces = textureLod(detailMap, s.xy, 0.0).a < 0.5;
-            if (pieces) { thickness = PIECES; }
+            float th = kind < 0.25 ? PIECES : THICK;
+            // met where the step ends, the ray's depth over it reaching the surface's; or else, if it went behind
+            // something during it, where it did (if it's no edge, the surface there is where the ray is)
+            float from = before;
+            float to = t;
+            vec2 at = s.xy;
+            bool met = min(origin.z + ray.z * from, p.z) <= surface + th;
+            if (!met && !wasBehind)
+            {
+                for (int j = 0; j < REFINE; j++)
+                {
+                    float mid = 0.5 * (from + to);
+                    vec3 m = behind(origin + ray * mid);
+                    if (m.z > 0.0) { to = mid; } else { from = mid; }
+                }
+                vec3 q = origin + ray * to;
+                vec3 m = behind(q);
+                at = m.xy;
+                met = m.z > 0.0 && min(origin.z + ray.z * from, q.z) <= q.z - m.z + th && !sea(at);
+            }
+            if (met && (to > near || dot(normalize(textureLod(normalMap, at, 0.0).xyz), normal) < 0.7))
+            {
+                hit = to;
+                hitFrom = from;
+                thick = th;
+                break;
+            }
+            if (into && kind >= 0.75)
+            {
+                inside = t;
+                insideFrom = before;
+            }
         }
-        // (a hit right by the start is the surface meeting itself, where it curves or its normal map tilts it)
-        if (s.z > 0.0 && s.z < thickness && t > 0.15 + 0.01 * position.z) { hit = t; break; }
-        if (s.z <= 0.0) { last = t; }   // (behind something thicker: the ray may come out the other side)
-        else if (through < 0.0 && !pieces) { through = t; }
+        wasBehind = isBehind;
+        before = t;
     }
-    // a ray that went behind something and never came out sees that rather than the sky (a hull, over water)
-    bool behindIt = hit < 0.0 && through > 0.0;
-    if (behindIt) { hit = through; }
+    // a ray that went into something solid and met nothing after sees that rather than the sky (a hull, over water)
+    bool behindIt = hit < 0.0 && inside > 0.0;
+    if (behindIt)
+    {
+        hit = inside;
+        hitFrom = insideFrom;
+    }
     if (hit < 0.0) { return; }
 
-    // between the last step in front and the first behind, where the ray met the surface
-    float lo = last;
+    // within the step, where the ray first went behind a surface (not the sea) no nearer than where the step
+    // started, or than where the ray did, going into something
+    float lo = hitFrom;
     float hi = hit;
+    float fromZ = origin.z + ray.z * (behindIt ? 0.0 : hitFrom);
     for (int i = 0; i < REFINE; i++)
     {
         float mid = 0.5 * (lo + hi);
-        if (behind(origin + ray * mid).z > 0.0) { hi = mid; } else { lo = mid; }
+        vec3 p = origin + ray * mid;
+        vec3 s = behind(p);
+        if (s.z > 0.0 && p.z - s.z >= min(fromZ, p.z) - thick && !sea(s.xy)) { hi = mid; } else { lo = mid; }
     }
     vec2 uv = behind(origin + ray * hi).xy;
 

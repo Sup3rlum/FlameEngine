@@ -1,0 +1,21 @@
+#version 460
+// The ocean's fields, back on the tiles (ocean_fft.comp), into what the surface samples, a layer a cascade: the
+// displacement (sideways by the choppiness, push.ocean.patches.w), x, up, z, and dDx/dz; and the slopes, dh/dx and
+// dh/dz, and dDx/dx and dDz/dz. (Their mip levels are made next, by halving.)
+#include "ocean.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2DArray fields;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2DArray displacements;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2DArray slopes;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int c = int(gl_GlobalInvocationID.z);
+    vec4 first = imageLoad(fields, ivec3(p, 2 * c));
+    vec4 second = imageLoad(fields, ivec3(p, 2 * c + 1));
+    float chop = push.ocean.patches.w;
+    imageStore(displacements, ivec3(p, c), vec4(first.x * chop, first.y, first.z * chop, first.w * chop));
+    imageStore(slopes, ivec3(p, c), vec4(second.x, second.y, second.z * chop, second.w * chop));
+}

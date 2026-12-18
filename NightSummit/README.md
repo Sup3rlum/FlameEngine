@@ -10,9 +10,10 @@ The showcase has seven scenes. **The alley** (the default) is a back alley built
 [Poly Haven](https://polyhaven.com)'s free models and textures. **Seoul** is a lane of shops and restaurants in Seoul
 at night after rain: every sign, shopfront and lit window is a rectangle light, the signs' words are real Korean, and
 people walk up the lane and along the street. **The cove** is a smugglers' cove from Poly Haven's Smuggler's Cove
-collection: photoscanned cliffs, a fort, ships at anchor and a pier, about 39 million triangles in all.
+collection: photoscanned cliffs, a fort, ships at anchor and a pier, about 39 million triangles in all, on a sea
+whose waves are made by FFTs.
 **The castle** is the Castle level with every material made for it, and a courtyard laid out to show what the
-renderer does, under a photographed sky. **Sponza** is Flame's own showcase scene, in pale stone and lit by the
+renderer does, under a photographed sky. **Sponza** is Flame's own showcase scene, in its real textures and lit by the
 sun's light bouncing round it (global illumination, which Flame didn't have). **The helmet** is Flame's dissolve as
 the gif at the top of the [repository's README](../README.md) shows it: the helmet burning away in blue sparks and
 coming back, here in a park. **The gallery** is an art gallery built to show light and materials: sunlight across a
@@ -52,9 +53,10 @@ change the shaders: the compiled SPIR-V is in `shaders/`. Run everything from th
 
 ```sh
 ./build.sh                  # or NSC=/path/to/nsc ./build.sh
-nsc fetch.ns --run          # once: the three scenes' models and textures, and two skies (about 1 GB), into
-                            # assets/ (nsc fetch.ns --run alley: only the alley's, about 200 MB; --run seoul:
-                            # about 165 MB; --run cove: about 700 MB; --run skies: about 50 MB)
+nsc fetch.ns --run          # once: four scenes' models and textures, and two skies (about 1 GB), into assets/
+                            # (nsc fetch.ns --run alley: only the alley's, about 200 MB; --run seoul: about
+                            # 165 MB; --run cove: about 700 MB; --run sponza: Sponza's own model and a lantern,
+                            # about 55 MB; --run skies: about 50 MB)
 ./showcase                  # the alley
 ./showcase --scene seoul    # Seoul
 ./showcase --scene cove     # the cove
@@ -70,7 +72,8 @@ nsc fetch.ns --run          # once: the three scenes' models and textures, and t
 Shift to move faster. Hold T to run the day forward and G to run it back, from sunrise to night (in the castle and
 the helmet, that first trades their photographed sky for the computed one, which can move). Press 1, 2 and 3 to
 toggle shadows, ambient occlusion and reflections, 4 to toggle the coarser meshes drawn far off, 5 to toggle bloom
-and emission's glow, 6 parallax occlusion mapping, 7 the rectangle lights and 8 global illumination; Esc quits. The
+and emission's glow, 6 parallax occlusion mapping, 7 the rectangle lights, 8 global illumination and 9 the cove's
+waves (still water without them); Esc quits. The
 title bar shows the time of day (under the computed sky), the frame rate and what was drawn.
 
 **Options.** `--view` starts at a camera preset (alley 0 to 4, Seoul 0 to 4, cove 0 to 4, castle 0 to 6, Sponza 0 to
@@ -79,7 +82,7 @@ day: 6 is sunrise, 18 sunset, and it's night by 21. The alley starts at 16.8 (16
 and the gallery at 16. The castle and
 the helmet have the sun where their skies were photographed, unless `--hour` gives them the computed sky, as T and G
 do (from 13.5 in the castle). `--off` starts without some of the renderer's features, as the keys toggle them: any of
-`shadows`, `occlusion`, `reflections`, `coarser`, `bloom`, `parallax`, `rectangles` and `gi`, separated by commas
+`shadows`, `occlusion`, `reflections`, `coarser`, `bloom`, `parallax`, `rectangles`, `gi` and `waves`, separated by commas
 (`--coarser off` is `--off coarser`). The comparisons in the [repository's README](../README.md) are made with it.
 
 **Without a window.** `./showcase --png out.png --view 1` renders one frame into a PNG. `--time` is how many seconds
@@ -195,7 +198,8 @@ three ships, cargo and plants. `fetch.ns` downloads them (about 700 MB) with thr
   fills the hollows between stones instead of fading through them. Each layer tiles at its own scale, from where it is.
 - **Plants**: ferns, grass, sorrel and larger plants in patches over the headlands. Their leaves are drawn on cards,
   cut out by their alpha maps. The smallest are drawn only as far off as they would still be more than a pixel or two.
-- **The sea**: two layers of drifting waves, which the screen-space reflections fill with the cliffs and the ships.
+- **The sea**: open water with waves made by FFTs (see the next section), smaller in the bay and breaking on the beach.
+  The screen-space reflections fill it with the cliffs and the ships.
 
 The cliff scans are millions of triangles each, and the whole cove is about 39 million. Drawn as it is, five times a
 frame (four shadow cascades and the G-buffer), it ran at 23 fps. What brings it to between 40 and 70 fps on a laptop
@@ -213,6 +217,51 @@ RTX 3050, depending on the view:
 - **Loading** is parallel. The textures are decoded and the coarser meshes made on every core, the biggest meshes first,
   handed to the threads as they finish. Every mesh and its coarser versions are uploaded through one staging buffer. The
   cove loads in about 10 seconds and uses about 4.2 GB of video memory.
+
+## The sea
+
+The cove's sea is an ocean simulation of the kind films and games use (Tessendorf's "Simulating Ocean Water"). Flame's
+water was a flat sheet with a normal map drifting over it. The sea here is the sum of tens of thousands of waves, each
+going its own way at the speed deep water gives its length. Their sizes are drawn at random from a wave spectrum:
+how much of a sea's height waves of each length and direction usually hold.
+`flame/ocean.ns` makes it on the CPU when the scene loads, and the GPU sums the waves each frame with inverse FFTs:
+
+- **The spectrum.** JONSWAP, in Goda's form, by significant wave height and peak period, spread round the waves'
+  heading by Donelan and Banner's function. There are two wave trains: the breeze's sea, a meter high with a 5.2 s
+  period, and a swell 0.7 m high with a 10 s period and a narrower spread. Both come in from the open sea toward the
+  beach. Each train is scaled so the waves on the grids are as high as it asks. Tests measure the height the grids
+  end up with (by Parseval's theorem, from the waves' amplitudes), and check that every wave's opposite sits where
+  the FFT needs it for the heights to come out real.
+- **Three cascades**, 256 by 256 waves each, on tiles 600, 87 and 14 m wide. Each holds its own band of wave
+  lengths: the first the swell and the long waves, the last the ripples. The bands part where the next tile holds
+  six of its longest waves, and no tile is a whole number of another, so their repeats don't line up.
+- **Each frame**, `ocean_evolve.comp` turns every wave on to the moment, at its deep-water frequency (rounded to a
+  whole number of cycles in 200 seconds, after which the sea comes round again). From that it makes the spectra of
+  eight real fields: the height; its slopes; the sideways displacement, which sharpens the crests and flattens the
+  troughs; and that displacement's derivatives. Two real fields go in each complex number, four in each texel.
+  `ocean_fft.comp` runs radix-2 Stockham FFTs in shared memory, a workgroup per row and then per column.
+  `ocean_assemble.comp` writes the displacement and the slopes, and blits halve them into mip levels. All of it
+  takes about 0.8 ms on a laptop RTX 3050, the surface included.
+- **The surface** is a grid of rings round the camera, out to the far plane. Each ring is farther out than the last by
+  as much as the camera is farther from it, so its triangles look about the same size everywhere. `ocean.vert` moves
+  each point by the displacement, sampling each cascade at the mip level as coarse as the points are apart. Waves
+  too short for the grid are left out rather than caught at random, where they would swim as the camera moves.
+  `ocean.frag` takes the normal from the slopes at the pixel's own mip level, divided by how much the displacement
+  stretches the surface. Far off, the water gets rougher, standing in for the waves too small to see, which widens
+  the sun's glitter.
+- **Foam** forms where the displacement folds the surface over: where its Jacobian, how much the waves squeeze the
+  surface, drops below 0.9 at a crest about to break. Along the shore, each wave runs in as a line of foam and leaves
+  some behind. Both are broken into lace by noise.
+- **The shore.** The scene gives the sea a grid of how deep the ground is under it, and how much of the waves get
+  there. In the cove, two thirds of them get into the bay, past the headlands, and less over the last 2.5 m of
+  depth, so the water lies still where it meets the sand. The water is lighter over the shallows. Light through the
+  crests, toward the sun, lightens them too, and the lighting pass shadows that with the rest.
+- **Reflections.** The sea writes a half into the G-buffer's detail alpha, and reflections pass over its waves rather
+  than meet them. Otherwise a ray off the back of one wave would go behind the next, and the screen-space reflections
+  would show the water in streaks, where the sky belongs.
+
+The ships don't ride the waves, and the water goes through their hulls as the flat sheet did. Pressing 9, or `--off
+waves`, stills the water, into a mirror.
 
 ## The castle
 
@@ -236,6 +285,42 @@ spheres, the plinth and the cars reflect (see Environment maps, below). Its sun 
 reaches across the courtyard. Hold T to trade it for the computed sky at 13:30, when everything there is in the sun,
 and watch the tower shadows sweep across the courtyard. By 18:00 the sun has gone behind the walls, and the torches
 and the spot lights take over.
+
+## Sponza
+
+Flame's `sponza.flen` is the Sponza atrium (Crytek's, as Morgan McGuire mended it) without its materials: its 381
+brushes all name brick, but for two that name grass. `nsc fetch.ns --run sponza` downloads the model itself, from
+Khronos' glTF samples, with Alexandre Pestana's PBR textures: 25 materials (the stone, brick, marble floor and
+columns, the lion's relief, the curtains and banners, the plants, the chains and the hanging pots), each with its
+color, normals, roughness and metal, at 1024 texels square. `scenes/sponza.ns` draws it in the level's place, and
+builds the level's brushes, in pale sandstone, only when it isn't there.
+
+- **Where.** Matched vertex by vertex, the level is the glTF's vertices times 0.0357914 with x and z turned round,
+  to within a hundredth of a unit. Turning both is a turn about the vertical; but glTF is right-handed and the
+  engine left-handed, so the level is a mirror image of the real atrium. The model is turned and scaled to the
+  level, and then moved across the middle of the atrium (z = 1.35), which both are symmetric about, but for what
+  hangs in the arcades. So the characters, the helmet, the lamps and the cameras stand where they did.
+- **Leaves and chains** are cut out of their cards by their color images' alpha. Those images are PNGs, which
+  NightSummit's `std::image` reads now: inflate (stored blocks, and fixed and dynamic Huffman codes), PNG's five
+  filters, every color type and bit depth, palettes, transparency and interlacing. Each of the three takes 30 to
+  70 ms. A masked glTF material whose color image has holes is cut out (`flame/gltf.ns`).
+- **Darker.** Every material's color is multiplied by 0.588, as it was in the original. That darker stone sends
+  less of the sunlit floor's light round the arcades (see Global illumination), so view 0 now stands at the
+  atrium's west end, on its middle, where it used to stand deep in the west arcade, which came out black.
+- **Lanterns.** The ground floor has 24: one in each arch of the two colonnades along the atrium, hung from its
+  crown before the curtain, and one from the vault over each bay of the aisles behind them and of the corners of the
+  halls at the ends. They are Poly Haven's wooden lantern (the cove's), their glass glowing, on iron rods. Each is a
+  warm point light that wavers slowly, by 5% at most, as a flame behind glass does. Point lights cast no shadows
+  here, so each reaches only about 12 units, about a bay, and little of its light lands where a wall would have
+  stopped it. Without the download (`--run sponza` fetches it now), glowing spheres stand in. Only Sponza has them:
+  other levels' ground floors are elsewhere.
+- **A warmer sun.** Sponza's sun is golden by day (`Daylight.warmth` 0.6: its light (1, 0.88, 0.74), where the
+  other scenes' is (1, 0.95, 0.88)). That alone hardly showed: exposed for the arcades, the sunlit atrium is many
+  times brighter than the screen can show, and the filmic curve, on each channel on its own, took it to white
+  whatever the sun's color (even an orange sun's). So Sponza's highlights also keep half their color
+  (`Environment.highlightHue`, see A frame), and the sunlit floor and walls come out pale gold. The sun's light
+  barely reaches the arcades bounced, in any case: the probes there see little of the sunlit floor, and the sky's
+  light and the lanterns' bring nearly all of theirs.
 
 ## The dissolve
 
@@ -266,7 +351,11 @@ map holds the noise.
   emission is halved and blurred across and down (`shaders/glow.frag`), and the lighting pass adds it over the lit
   image and the sky. Flame's blurred image was 8-bit, so nothing in it was brighter than 1. Scaling down to that
   keeps the halo as wide as the band, however bright the band is, and the band's color (clamping each channel would
-  turn it cyan). The helmet scene's glow is 1.5, a little more than Flame's.
+  turn it cyan). The helmet scene's glow is 1.5, a little more than Flame's. Flame's halo, the same width on the
+  screen at any distance, was far wider than what glowed once that was far off: a lantern down Sponza's hall, a few
+  pixels across, glowed as a blob that hid it. So from about 12 units away, what glows glows less, by how much
+  smaller its halo would be there, squared. And each of the blur's steps is read at as many points as it is pixels
+  long: read once a step, something a pixel or two wide fell between them, and its halo came out in streaks.
 - **Reflections.** The screen-space reflections treat a dissolving model's pieces as thin (the G-buffer marks them).
   Otherwise rays slip behind the pieces and pick up whatever is there, in grainy speckles.
 
@@ -353,8 +442,10 @@ Vulkan 1.3 GPU runs it. The code is in `flame/gi.ns`, `Renderer::buildGlobalIllu
   brick. That sends back a quarter of the red light on it and a twentieth of the green and blue, so the light
   bouncing round the arcades was nearly gone by the time it reached their vaults and bays, and they came out black.
   A path tracer marched through the same field, with four bounces and no probes, found them just as dark, so the
-  probes were right and the brick was the trouble. Sponza is now built of pale sandstone, with paler floor tiles, as
-  the real Sponza is, and the light bounces round it as it does there. Levels opened with `--map` keep the brick.
+  probes were right and the brick was the trouble. Sponza is now built of its own stone (see Sponza, above), or,
+  until that's downloaded, of pale sandstone with paler floor tiles. Its own stone sends back about a fifth of the
+  light, where the sandstone sent back half, so its arcades are darker than the stand-ins' were, as the real
+  atrium's are. Levels opened with `--map` keep the brick.
 - **Exposure.** Without global illumination, the ambient light is the sky's, dimmed by `Environment.ambient` (0.35),
   which stands in for how much of the sky is hidden. The rays find that out for themselves, so they take the sky as
   bright as it is drawn. The atrium then comes out as dark next to the open sky as it really is: its arcades get a
@@ -447,13 +538,14 @@ Building the gallery turned up two faults in global illumination, now fixed:
 | `Renderer/Effects/BlurRenderer`, `DXShaders/Renderer/PostProcess/GaussianBlur*` | `Renderer::renderGlow`, `shaders/glow.frag` | emission's glow |
 | `GameSystem/Environment/EnvironmentMap`, `Renderer/Environment/IrradianceRenderer`, `DXShaders/Utilities/PBR/Irradiance*` | `flame/environment.ns`, `Renderer::setEnvironment`, `shaders/env_*.frag` and `sky.glsl` | environment maps, from HDR panoramas |
 | | `flame/gi.ns`, `Renderer::buildGlobalIllumination` and `updateGlobalIllumination`, `shaders/gi*` | global illumination from probes traced through a distance field (DDGI) |
+| | `flame/ocean.ns`, `Renderer::buildOcean` and `updateOcean`, `shaders/ocean*` | the cove's sea: waves from a spectrum, summed by inverse FFTs on the GPU |
 | | `Renderer::meter`, `shaders/meter.comp` | automatic exposure: the lit image metered, and the exposure adapting as eyes do |
 | | `flame/gltf.ns` | glTF 2.0 models, as `.gltf` or `.glb`: meshes, node transforms, metallic-roughness materials, skins and animations, mirrored into Flame's left-handed space |
 | `Showcase`, `GameScripts/PlayerScript` | `showcase.ns`, `scenes/` | the window, the options and the first-person camera; the seven scenes, and in `scenes/common.ns` what they share |
 | | `scenes/lettering.ns` | Hangul syllables, Latin capitals and digits as strokes, for neon and painted signs |
 | | `scenes/people.ns` | Seoul's people: the characters, dressed, walking and standing |
 | | `flame/ltc.ns`, `fit-ltc.ns`, `shaders/area.glsl` | the rectangle lights' table (linearly transformed cosines), fitted to GGX; their diffuse light, which global illumination shares |
-| | `fetch.ns` | downloads the alley's, Seoul's and the cove's assets and two skies from Poly Haven, and Seoul's people from Poly Pizza |
+| | `fetch.ns` | downloads the alley's, Seoul's and the cove's assets and two skies from Poly Haven, Seoul's people from Poly Pizza, and Sponza's own model from Khronos' glTF samples |
 
 ## A frame
 
@@ -462,7 +554,8 @@ The frame follows `DeferredRenderer::Render`:
 1. **Staging.** The camera, lights and shadow cascades go into one buffer per frame in flight, which the shaders
    read through its address. The joint matrices of every rigged model go into another. Where the scene has global
    illumination, the next 1,536 of its probes trace their rays through the distance field, and blend what they
-   bring back into their irradiance and distances.
+   bring back into their irradiance and distances. Where it has a sea, its waves are turned on to the moment and
+   summed by inverse FFTs.
 2. **Shadows.** The sun has four cascades of variance shadow maps (depth and depth squared). Each cascade is
    fitted to a sphere around its slice of the view, so its size doesn't change as the camera turns, and moved
    in whole shadow-map texels, so it doesn't shimmer as the camera moves. The slices step between even and
@@ -477,7 +570,7 @@ The frame follows `DeferredRenderer::Render`:
    and Flame's shader turns them into black pixels. Layered ground mixes three materials by the weights in its mesh
    and by their height maps. Cut-out materials, such as leaves on cards, are drawn after the rest, with pipelines of
    their own that discard where the alpha map is below half, and so are models that dissolve. Everything else keeps
-   early depth testing.
+   early depth testing. A sea's surface is drawn last.
 4. **Ambient occlusion** from depth and normals, blurred.
 5. **Lighting.** Flame's metallic/roughness BRDF lights the G-buffer for the sun, point and spot lights, into an HDR
    image. Rectangle lights are integrated over linearly transformed cosines. Only the 64 nearest point lights and the
@@ -490,33 +583,41 @@ The frame follows `DeferredRenderer::Render`:
    find the sky hidden. The specular term uses the split-sum fit for its strength and is hidden where the ambient
    occlusion says the surroundings are close. Fog is applied and the sky (the panorama, if there is one) is drawn
    behind everything. Where the scene has it, the emission's glow is added over both: the emission, halved and
-   blurred just after the G-buffer is drawn.
+   blurred just after the G-buffer is drawn, what's far off fading.
 6. **Reflections.** For smooth surfaces, the mirror ray is marched through the depth buffer. Where it meets
-   something on screen, what the lighting pass drew there replaces the sky the ambient term assumed. Rays pass
-   behind the pieces of a model that is dissolving, which are thin.
+   something on screen, what the lighting pass drew there replaces the sky the ambient term assumed. Going behind
+   what's drawn isn't meeting it: from the camera, a ray off the floor beyond a pillar goes behind the pillar, which
+   mustn't show in the floor there. So a ray meets a surface only where it goes less than 0.3 m behind it. Where it
+   goes behind something during a step, the step is searched for the place. If the depth on screen jumps there, at
+   the edge of something nearer, the ray passes behind it and goes on. A ray that went into something no nearer
+   than its start (a hull, from the water) and meets nothing after shows that. One left hidden behind something
+   nearer keeps the sky, since what it would meet isn't on screen. Rays pass behind the pieces of a model that is
+   dissolving, which are thin, and over the sea's waves.
 7. **Post-processing.** Bloom is downsampled over six levels and added back on the way up. The first level
    averages by brightness (Karis), so a single bright pixel doesn't flicker. Where the scene's camera adapts
    (Sponza's and the gallery's), the lit image is metered, and the exposure moves toward what it asks. Exposure and
    the ACES filmic curve then produce an sRGB image, and FXAA writes the result to the window or to the image being
-   saved.
+   saved. The curve works on each channel on its own, so whatever is much brighter than the screen can show goes
+   white. Where a scene asks (Sponza), the bright keep some of their color: the curve is mixed toward the curve of
+   their brightest channel, the others kept in proportion.
 
 ## Differences from Flame
 
 - **Stand-ins.** SSAO replaces HBAO+ (NVIDIA's library) and FXAA replaces SMAA. Each material is the same four maps
-  a `.flmt` holds, made from noise and one of fifteen patterns (`Surface` and `Pattern` in `flame/materials.ns`).
-  A level's materials are picked from the words in their names (brick, grass, gold, steel, wood, cloth...). Sponza's
-  level names only two materials, brick and grass, so the showcase builds Sponza of pale sandstone, as the real one
-  is, and gives its floors tiles (see Global illumination). Environment maps are Poly Haven's HDR panoramas in place
-  of Flame's cube maps, which aren't in the repository; what Flame's `IrradianceRenderer` made from them is made in
-  much the same way when a scene loads.
+  a `.flmt` holds, made from noise and one of fifteen patterns (`Surface` and `Pattern` in `flame/materials.ns`). A
+  level's materials are picked from the words in their names (brick, grass, gold, steel, wood, cloth...). Sponza's
+  level names only two materials, brick and grass, so the showcase draws Sponza's own model in its place, with its
+  textures (see Sponza); until that's downloaded, it builds Sponza of pale sandstone with tiled floors. Environment
+  maps are Poly Haven's HDR panoramas in place of Flame's cube maps, which aren't in the repository; what Flame's
+  `IrradianceRenderer` made from them is made in much the same way when a scene loads.
 - **Added.** Screen-space reflections, which Flame has but leaves disabled. A time of day (`Daylight` in
   `flame/scene.ns`) moves the sun and colors it and the sky, through dusk into night. There are flickering lights,
-  too. glTF models with JPEG textures (decoded by NightSummit's `std::image`, which can't read PNG yet), static
-  batching, and wet surfaces. Coarser meshes for distance and shadows, made by vertex clustering when a scene loads.
-  Layered ground, cut-out foliage, and draw distances for small things. Rectangle lights (linearly transformed
-  cosines, with the table fitted here) and bloom. Rigged and animated glTF characters, and walkers that follow
-  routes at the pace of their walk. Global illumination: probes whose rays are traced through a distance field.
-  Automatic exposure, which adapts as eyes do.
+  too. glTF models with JPEG and PNG textures (decoded by NightSummit's `std::image`), static batching, and wet
+  surfaces. Coarser meshes for distance and shadows, made by vertex clustering when a scene loads. Layered ground,
+  cut-out foliage, and draw distances for small things. Rectangle lights (linearly transformed cosines, with the
+  table fitted here) and bloom. Rigged and animated glTF characters, and walkers that follow routes at the pace of
+  their walk. Global illumination: probes whose rays are traced through a distance field. Automatic exposure, which
+  adapts as eyes do. An FFT ocean.
 - **Left out.** PhysX, the Ultralight UI, atmospheric scattering (a sky gradient takes its place), particles, the
   editor and FlameEncoder.
 - **Fixed.** `DistributionGGX` in Flame's BRDF multiplied its numerator by `NdotH`, which darkens highlights; this
@@ -549,6 +650,11 @@ CC0; the cove's are its "Smuggler's Cove" collection and three of its ground tex
 helmet's skies: `kloofendal_48d_partly_cloudy_puresky` and `park_parking`. They are not part of this
 repository: `fetch.ns` downloads them into `assets/`, which git ignores. Each asset is in a folder named after it,
 and Poly Haven's page for it is `https://polyhaven.com/a/<name>`.
+
+Sponza is Crytek's Sponza model (by Frank Meinl, modified by Morgan McGuire), with Alexandre Pestana's PBR
+textures, as Khronos keeps it in its [glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Sponza).
+It is not CC0: it is under the CRYENGINE Limited License Agreement (`assets/Sponza/LICENSE.md`, which `fetch.ns`
+downloads with it), and it is not part of this repository either.
 
 Seoul's people are characters from [Quaternius](https://quaternius.com)' Ultimate Modular Men and Women packs,
 downloaded from [Poly Pizza](https://poly.pizza) into `assets/people/`. All are CC0 but one: the woman in the suit

@@ -1,0 +1,42 @@
+#version 460
+// An inverse FFT along every row (push.params.x 0) or down every column (1) of the ocean's fields
+// (ocean_evolve.comp's), in place: a workgroup a line of a layer, its N values (two complex numbers each) in shared
+// memory, through log2(N) radix-2 passes of Stockham's form (each reading one half of the memory and writing the other,
+// which leaves the result in order, with no bit reversal). Not scaled by 1/N: the spectrum's amplitudes are the
+// waves' own (flame::ocean).
+#include "ocean.glsl"
+
+layout(local_size_x = 128) in;      // N / 2: a butterfly each a pass
+layout(set = 0, binding = 1, rgba32f) uniform image2DArray fields;
+
+shared vec4 lines[2][N];
+
+vec4 turned(vec4 a, vec2 w) { return vec4(cmul(a.xy, w), cmul(a.zw, w)); }
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    int line = int(gl_WorkGroupID.x);
+    int layer = int(gl_WorkGroupID.y);
+    bool rows = push.params.x < 0.5;
+    ivec3 first = rows ? ivec3(t, line, layer) : ivec3(line, t, layer);
+    ivec3 second = first + (rows ? ivec3(N / 2, 0, 0) : ivec3(0, N / 2, 0));
+    lines[0][t] = imageLoad(fields, first);
+    lines[0][t + N / 2] = imageLoad(fields, second);
+    barrier();
+    uint from = 0u;
+    for (uint span = 1u; span < uint(N); span <<= 1u)
+    {
+        uint k = t & (span - 1u);
+        float angle = PI * float(k) / float(span);
+        vec4 a = lines[from][t];
+        vec4 b = turned(lines[from][t + N / 2], vec2(cos(angle), sin(angle)));
+        uint to = (t - k) * 2u + k;
+        lines[1u - from][to] = a + b;
+        lines[1u - from][to + span] = a - b;
+        from = 1u - from;
+        barrier();
+    }
+    imageStore(fields, first, lines[from][t]);
+    imageStore(fields, second, lines[from][t + N / 2]);
+}

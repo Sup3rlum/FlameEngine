@@ -19,4 +19,7 @@ glslc --target-env=vulkan1.3 -O gi_flood.comp -o gi_flood.comp.spv
 glslc --target-env=vulkan1.3 -O -DFIELD gi_flood.comp -o gi_field.comp.spv
 glslc --target-env=vulkan1.3 -O gi_blend.comp -o gi_irradiance.comp.spv
 glslc --target-env=vulkan1.3 -O -DDEPTH gi_blend.comp -o gi_depth.comp.spv
+for f in ocean_evolve ocean_fft ocean_assemble; do glslc --target-env=vulkan1.3 -O $f.comp -o $f.comp.spv; done
+glslc --target-env=vulkan1.3 -O ocean.vert -o ocean.vert.spv
+glslc --target-env=vulkan1.3 -O ocean.frag -o ocean.frag.spv
 echo "shaders compiled"

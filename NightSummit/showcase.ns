@@ -19,8 +19,10 @@
 //            cobbled courtyard, grass round about. In the courtyard, a grid of spheres from mirror to matte in metal
 //            and in plastic, blocks of each pattern in relief, the helmet on marble (dissolving), two cars (one
 //            turning under spot lights), the animated characters, and flickering torches.
-//   sponza   the Sponza atrium (or the level --map names) with the characters, the helmet (dissolving) and lamps
-//            circling them, the level's materials stood in for by its names' words.
+//   sponza   the Sponza atrium (or the level --map names) with the characters, the helmet (dissolving), lamps
+//            circling them and lanterns through its ground floor: Sponza's own model, with its textures, once
+//            fetch.ns has downloaded it, and until then (and for the other levels) the level, its materials stood in
+//            for by its names' words.
 //   helmet   Flame's dissolve as its showcase's gif showed it: the helmet alone on a grey ground in a park (Poly
 //            Haven's, an environment map, as Flame's was a forest's), burning away along a noise map in blue sparks
 //            and coming back.
@@ -30,19 +32,20 @@
 //            courtyard. Global illumination bounces the sun's and the sky's light, and by night (--hour 21, or T) the
 //            lamps', the spot lights' and the softboxes'.
 //
-//     nsc fetch.ns --run                            once: downloads the alley's, the cove's and Seoul's models and
-//                                                   textures and the castle's and the helmet's skies (about 1 GB,
-//                                                   all CC0 but one character, CC BY 3.0) into assets/ (or one
-//                                                   part: --run alley, about 200 MB; cove, 700 MB; seoul, 165 MB;
-//                                                   skies, 50 MB). Without the skies, the castle and the helmet
-//                                                   have the sky the others have
+//     nsc fetch.ns --run                            once: downloads the alley's, the cove's, Seoul's and Sponza's
+//                                                   models and textures and the castle's and the helmet's skies
+//                                                   (about 1 GB, all CC0 but one character, CC BY 3.0, and Sponza,
+//                                                   Crytek's) into assets/ (or one part: --run alley, about 200 MB;
+//                                                   cove, 700 MB; seoul, 165 MB; sponza, 55 MB; skies, 50 MB).
+//                                                   Without the skies, the castle and the helmet have the sky the
+//                                                   others have
 //     ./build.sh && ./showcase                      fly: W A S D, Space and C, drag with the left button to look,
 //                                                   Shift faster. T and G: the time of day forward and back
 //                                                   (from under an environment map, the computed sky again).
 //                                                   1: shadows  2: ambient occlusion  3: reflections
 //                                                   4: coarser meshes far off  5: bloom and glow  6: parallax
 //                                                   7: rectangle lights  8: global illumination (Sponza's and
-//                                                   the gallery's)
+//                                                   the gallery's)  9: the cove's waves (or still water)
 //                                                   Esc: quit
 //     ./showcase --scene seoul                      another scene (cove, castle, sponza, helmet, gallery; --map Castle
 //                                                   and the like: another level in Sponza's place)
@@ -58,8 +61,9 @@
 //     ./showcase --frames 600                       stops by itself after 600 frames
 //     ./showcase --coarser off                      always the meshes themselves, never their coarser versions
 //     ./showcase --off shadows,bloom                what to start without, of shadows, occlusion, reflections,
-//                                                   coarser, bloom, parallax, rectangles (the rectangle lights)
-//                                                   and gi (global illumination), as keys 1 to 8 toggle them
+//                                                   coarser, bloom, parallax, rectangles (the rectangle lights),
+//                                                   gi (global illumination) and waves (the sea's), as keys 1 to 9
+//                                                   toggle them
 //
 // Run it from the NightSummit folder: it reads ../Showcase/Assets, assets/ (which fetch.ns fills) and shaders/*.spv
 // (which ./build-shaders.sh makes).
@@ -165,7 +169,7 @@ struct Setup
     var off: List<String>;      // the renderer's features to start without (--off; --coarser off)
 }
 
-const FEATURES = "shadows, occlusion, reflections, coarser, bloom, parallax, rectangles and gi";
+const FEATURES = "shadows, occlusion, reflections, coarser, bloom, parallax, rectangles, gi and waves";
 
 // Turns off the features `setup` names.
 def turnOff(r: Renderer&, setup: const Setup&) -> Result<void>
@@ -180,6 +184,7 @@ def turnOff(r: Renderer&, setup: const Setup&) -> Result<void>
         else if (name == "parallax") { r.parallaxOn = false; }
         else if (name == "rectangles") { r.rectanglesOn = false; }
         else if (name == "gi") { r.giOn = false; }
+        else if (name == "waves") { r.wavesOn = false; }
         else
         {
             eprint(f"flame: --off takes {FEATURES}, separated by commas, not '{name}'");
@@ -320,7 +325,7 @@ def main() -> Result<void>
     var scene = attempt build(r, setup);
     print("Fly: W A S D, Space and C, drag with the left button to look, Shift faster.  T and G: the time of day.  " +
           "1: shadows  2: ambient occlusion  3: reflections  4: coarser meshes far off  5: bloom  6: parallax  7: rectangle lights  " +
-          "8: global illumination  Esc: quit");
+          "8: global illumination  9: waves  Esc: quit");
 
     var mouse = Mouse{};
     let (mx, my) = window.cursor();
@@ -338,6 +343,7 @@ def main() -> Result<void>
     var was6 = false;
     var was7 = false;
     var was8 = false;
+    var was9 = false;
     let name = setup.scene == "sponza" ? setup.map : setup.scene;
     while (!window.shouldClose() && (limit < 0L || frames < limit))
     {
@@ -354,6 +360,7 @@ def main() -> Result<void>
         let down6 = window.key(glfw::Key::Num6);
         let down7 = window.key(glfw::Key::Num7);
         let down8 = window.key(glfw::Key::Num8);
+        let down9 = window.key(glfw::Key::Num9);
         if (down1 && !was1) { r.shadowsOn = !r.shadowsOn; }
         if (down2 && !was2) { r.occlusionOn = !r.occlusionOn; }
         if (down3 && !was3) { r.reflectionsOn = !r.reflectionsOn; }
@@ -362,6 +369,7 @@ def main() -> Result<void>
         if (down6 && !was6) { r.parallaxOn = !r.parallaxOn; }
         if (down7 && !was7) { r.rectanglesOn = !r.rectanglesOn; }
         if (down8 && !was8) { r.giOn = !r.giOn; }
+        if (down9 && !was9) { r.wavesOn = !r.wavesOn; }
         was1 = down1;
         was2 = down2;
         was3 = down3;
@@ -370,6 +378,7 @@ def main() -> Result<void>
         was6 = down6;
         was7 = down7;
         was8 = down8;
+        was9 = down9;
 
         steer(scene, window, mouse, dt);
         turnTheDay(scene, window, dt);
@@ -393,13 +402,14 @@ def main() -> Result<void>
             let relief = r.parallaxOn ? "on" : "off";
             let rects = r.rectanglesOn ? "on" : "off";
             let bounce = !r.giBuilt ? "none" : r.giOn ? "on" : "off";
+            let waves = !scene.sea.on ? "none" : r.wavesOn ? "on" : "off";
             let hour = scene.daylight.hour as int64;
             let minute = ((scene.daylight.hour - hour as float32) * 60.0f) as int64;
             let pad = minute < 10L ? "0" : "";
             // an environment map's sun is where the photograph has it, at no hour of the scene's
             let when = scene.environment.map > 0.0f ? "" : f" at {hour}:{pad}{minute}";
             window.setTitle(f"Flame on NightSummit: {name}{when}, {shown} fps, {describe(r)} " +
-                            f"(1: shadows {shadows}, 2: ambient occlusion {ao}, 3: reflections {mirrors}, 4: coarser far off {lod}, 5: bloom {glow}, 6: parallax {relief}, 7: rectangle lights {rects}, 8: global illumination {bounce}, T and G: time of day)");
+                            f"(1: shadows {shadows}, 2: ambient occlusion {ao}, 3: reflections {mirrors}, 4: coarser far off {lod}, 5: bloom {glow}, 6: parallax {relief}, 7: rectangle lights {rects}, 8: global illumination {bounce}, 9: waves {waves}, T and G: time of day)");
             shown = 0L;
             secondStart = now;
         }

@@ -1,14 +1,16 @@
 // fetch.ns - downloads the models and textures of the showcase's alley, cove and Seoul lane from Poly Haven
 // (polyhaven.com; every asset there is CC0, free to use for anything), Seoul's passers-by (Quaternius' characters,
-// from Poly Pizza, poly.pizza), and the HDR skies the helmet and the castle are lit by (Poly Haven's too) into
+// from Poly Pizza, poly.pizza), the HDR skies the helmet and the castle are lit by (Poly Haven's too), and Sponza's
+// own model, with its textures (from Khronos' glTF samples, github.com/KhronosGroup/glTF-Sample-Assets) into
 // assets/, where the showcase finds them:
 //     nsc fetch.ns --run              all of them (about 1 GB)
-//     nsc fetch.ns --run cove         one scene's: alley (about 200 MB), cove (about 700 MB) or seoul (about 165 MB),
-//                                     or skies (about 50 MB)
+//     nsc fetch.ns --run cove         one scene's: alley (about 200 MB), cove (about 700 MB), seoul (about 165 MB) or
+//                                     sponza (about 55 MB), or skies (about 50 MB)
 // Run it again to finish an interrupted download: files already there at their full size are kept. Each asset gets a
 // folder of its own: assets/<name>/ holds a model's .gltf, .bin and textures/, a texture set's four maps, or a sky's
 // .hdr. Poly Haven's API (api.polyhaven.com/files/<name>) says where each file is; curl fetches them. The characters
-// are one .glb each, in assets/people/.
+// are one .glb each, in assets/people/. Sponza is in assets/Sponza/: its .gltf, then the .bin and the images that
+// names, and its LICENSE.md. It isn't CC0: it is Crytek's, under the CRYENGINE Limited License Agreement.
 
 import std::io;
 import std::string;
@@ -21,6 +23,7 @@ import std::env;
 extern def system(command: int8*) -> int32;
 
 const HOST = "https://dl.polyhaven.org/file/ph-assets/";
+const SAMPLES = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/";
 
 // A model (as glTF) or a texture set (as JPEGs), at a resolution: 1k, 2k or 4k; or a file from elsewhere, at `url`,
 // `size` bytes long, kept as assets/<name>.glb.
@@ -32,6 +35,7 @@ struct Asset
     var url: String;
     var size: int64;
     var sky: bool;          // an HDR panorama, as a Radiance .hdr
+    var sample: bool;       // one of Khronos' glTF sample models (SAMPLES/<name>/glTF/<name>.gltf), not Poly Haven's
 }
 
 const PIZZA = "https://static.poly.pizza/";
@@ -125,19 +129,31 @@ def skies() -> List<Asset>
     return [sky("park_parking"), sky("kloofendal_48d_partly_cloudy_puresky")];
 }
 
+// Sponza's own model: Crytek's atrium (by Frank Meinl, mended by Morgan McGuire), with Alexandre Pestana's PBR
+// textures, as Khronos keeps it (its 25 materials and 69 images, at 1024 square); and the lantern hung through its
+// ground floor, Poly Haven's, as the cove's.
+def sponza() -> List<Asset>
+{
+    var a = Asset{String("Sponza"), String(""), true};
+    a.sample = true;
+    return [a, model("wooden_lantern_01")];
+}
+
 // The assets of the scenes named (all of them, if none is), each once.
 def assets(scenes: const List<String>&) -> Result<List<Asset>>
 {
     var out: List<Asset>;
     var names: List<String>;
-    for (scene in scenes.len() > 0L ? scenes : [String("alley"), String("cove"), String("seoul"), String("skies")])
+    for (scene in scenes.len() > 0L ? scenes : [String("alley"), String("cove"), String("seoul"), String("sponza"),
+                                                String("skies")])
     {
-        if (scene != "alley" && scene != "cove" && scene != "seoul" && scene != "skies")
+        if (scene != "alley" && scene != "cove" && scene != "seoul" && scene != "sponza" && scene != "skies")
         {
-            eprint(f"fetch: there's no scene called '{scene}' (alley, cove, seoul or skies)");
+            eprint(f"fetch: there's no scene called '{scene}' (alley, cove, seoul, sponza or skies)");
             return Error("an unknown scene");
         }
-        for (a in scene == "alley" ? alley() : scene == "cove" ? cove() : scene == "seoul" ? seoul() : skies())
+        for (a in scene == "alley" ? alley() : scene == "cove" ? cove() : scene == "seoul" ? seoul() :
+                  scene == "sponza" ? sponza() : skies())
         {
             if (names.contains(a.name)) { continue; }
             names.append(a.name.copy());
@@ -235,9 +251,55 @@ def filesOf(a: const Asset&, index: const Json&) -> Result<List<(String, String,
     return out;
 }
 
+// Fetches one of Khronos' sample models: its .gltf and license, then the buffers and images the .gltf names, beside
+// it (the files are on GitHub, which doesn't say their sizes beforehand: any file already there is kept).
+def fetchSample(a: const Asset&, counts: (int64, int64, int64)&) -> Result<void>
+{
+    let folder = f"assets/{a.name}";
+    let from = f"{SAMPLES}{a.name}/";
+    let gltf = f"{folder}/{a.name}.gltf";
+    var files = [(gltf.copy(), f"{from}glTF/{a.name}.gltf"), (f"{folder}/LICENSE.md", f"{from}LICENSE.md")];
+    var got = 0L;
+    for (var i = 0L; i < files.len(); i++)
+    {
+        let (file, url) = files[i];
+        if (attempt download(url, file, 0L))
+        {
+            got++;
+            counts.1 += fs::size(file).valueOr(0L);
+        }
+        else { counts.2 += 1L; }
+        if (file != gltf) { continue; }
+        // the rest, as it names them
+        let model = attempt json::parse(attempt readFile(gltf)) else "the model's .gltf";
+        for (list in ["buffers", "images"])
+        {
+            if (model.lookup(list) == null) { continue; }
+            for (entry in model[list].items())
+            {
+                let uri = attempt entry.getString("uri");
+                if (!plain(uri) || uri.contains("/"))
+                {
+                    eprint(f"fetch: refusing the file name '{uri}'");
+                    return Error("an unexpected file name");
+                }
+                files.append((f"{folder}/{uri}", f"{from}glTF/{uri}"));
+            }
+        }
+    }
+    counts.0 += got;
+    print(f"{a.name}: {files.len()} files" + (got > 0L ? f", {got} downloaded" : ""));
+    return;
+}
+
 // Fetches an asset's files (those not there yet), adding to the counts: files downloaded, their bytes, files kept.
 def fetch(a: const Asset&, counts: (int64, int64, int64)&) -> Result<void>
 {
+    if (a.sample)
+    {
+        attempt fetchSample(a, counts);
+        return;
+    }
     if (a.url.len() > 0L)
     {
         if (!a.url.startsWith(PIZZA))

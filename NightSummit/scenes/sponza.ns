@@ -1,6 +1,8 @@
 // scenes::sponza - the Sponza atrium (or another of Flame's levels) with the characters, the helmet (dissolving),
-// and lamps circling them; the level's materials stood in for by its names' words (Sponza's own in pale sandstone);
-// global illumination, the sun's light bouncing round the arcades (flame::gi); and a camera that adapts to it.
+// lamps circling them, and (in Sponza) lanterns through its ground floor; global illumination, the sun's light
+// bouncing round the arcades (flame::gi); and a camera that adapts to it. The atrium is Sponza's own model, with its
+// materials and textures, when `nsc fetch.ns --run sponza` has downloaded it; otherwise, and for the other levels,
+// the level's brushes, their materials stood in for by their names' words.
 
 import std::io;
 import std::string;
@@ -12,14 +14,48 @@ import flame::animation;
 import flame::scene;
 import flame::materials;
 import flame::renderer;
+import flame::gltf;
+import std::fs;
 import scenes::common;
 
 def sponzaViews() -> List<View>
 {
-    return [View{Vec3{-46.0f, 9.0f, 0.0f}, PI * 0.5f, -0.08f},     // down the atrium
+    return [View{Vec3{-38.0f, 6.0f, 1.35f}, PI * 0.5f, -0.05f},    // down the atrium, from its middle at the west end
             View{Vec3{-20.0f, 5.5f, 8.0f}, PI * 0.62f, -0.12f},    // the characters
             View{Vec3{-30.0f, 6.0f, 6.5f}, PI * 0.78f, -0.25f},    // the helmet
             View{Vec3{30.0f, 4.0f, -2.0f}, -PI * 0.5f, 0.55f}];    // up at the galleries and the sky
+}
+
+// Sponza's own model (Crytek's, as Khronos keeps it in glTF, with PBR textures), where Flame's level is. The level
+// is the same model, without its materials (its 381 brushes all say brick, but for two that say grass): the glTF's
+// vertices times 0.0357914, with x and z turned round. Turning both is a turn about the vertical; but glTF is
+// right-handed, and the engine left-handed, so the level is a mirror image of the atrium, which flame::gltf's model
+// (z mirrored as it's read) isn't. So the model is turned and scaled to the level, and then, rather than mirrored to
+// it, moved across the middle of the atrium (z = 1.35, about which both are symmetric, but for what hangs in their
+// arcades): everything the scene puts in the level stands where it did.
+const SPONZA_SCALE = 4.473925f;            // 0.0357914 over the glTF's own 0.008
+const SPONZA_MIDDLE = 1.35f;
+
+def addSponzaModel(scene: Scene&, r: Renderer&) -> Result<AABB>
+{
+    var models: Models;
+    let m = attempt models.load(String("Sponza"));
+    let at = placed(Vec3{0.0f, 0.0f, 2.0f * SPONZA_MIDDLE}, PI, SPONZA_SCALE);
+    var b: Batches;
+    for (part in models.models[m].parts)
+    {
+        let material = part.material >= 0L ? part.material : 0L;
+        let recipe = Recipe{key: f"Sponza/{material}", source: models.models[m].materials[material]};
+        b.add(recipe, part.mesh, at, true, chunkOf(at.transformPoint(part.mesh.bounds.center()), 32.0f));
+    }
+    var bounds: AABB;
+    for (piece in b.pieces)
+    {
+        bounds.enclose(piece.mesh.bounds.lo);
+        bounds.enclose(piece.mesh.bounds.hi);
+    }
+    attempt b.spawn(scene, r, models);
+    return bounds;
 }
 
 // A level's brushes as props, each with its material. The levels' materials aren't in the repository, and Sponza
@@ -52,12 +88,88 @@ def addLevel(scene: Scene&, r: Renderer&, lib: Library&, path: const String&, pa
     return level.bounds;
 }
 
+// Lanterns through the ground floor, warm, and wavering slowly and a little, as flames behind glass do: in each arch
+// of the two colonnades along the atrium, hung from its crown before its curtain, and from the vaults over the middle
+// of each bay of the aisles behind them and of the halls' corners at the ends. They are Poly Haven's wooden lantern,
+// as the cove's, their glass glowing, on iron rods; without the download, glowing spheres. (The colonnades run along
+// the atrium at z = -7.3 and 9.8, their arches' middles 13.2 apart, their crowns 13 up; the aisles behind them reach
+// the walls at -20.4 and 23.3 under vaults 13.7 up; the halls at the ends, x = -46.6 and 51.2.)
+def addLanterns(scene: Scene&, r: Renderer&, lib: Library&, floor: float32) -> Result<void>
+{
+    let scale = 3.2f;
+    let lantern = "wooden_lantern_01";
+    let modeled = fs::isFile(DOWNLOADS + lantern + "/" + lantern + ".gltf");
+    var models: Models;
+    var b: Batches;
+    var spots: List<(Vec3, float32)>;      // where each lantern's bottom is, and how high its rod is hung from
+    for (x in [-24.2f, -10.9f, 2.2f, 15.5f, 28.7f])
+    {
+        spots.append((Vec3{x, floor + 8.6f, -6.2f}, floor + 13.0f));
+        spots.append((Vec3{x, floor + 8.6f, 8.7f}, floor + 13.0f));
+        spots.append((Vec3{x, floor + 7.0f, -13.9f}, floor + 13.7f));
+        spots.append((Vec3{x, floor + 7.0f, 16.6f}, floor + 13.7f));
+    }
+    for (x in [-38.8f, 43.2f])
+    {
+        for (z in [-13.9f, 16.6f]) { spots.append((Vec3{x, floor + 7.0f, z}, floor + 13.7f)); }
+    }
+    var rods: MeshData;
+    for (i, spot in enumerate(spots))
+    {
+        let (at, hung) = spot;
+        let seed = i as float32 * 1.37f;
+        let flame = at + Vec3{0.0f, 0.2f * scale, 0.0f};
+        if (modeled)
+        {
+            let m = attempt models.load(lantern);
+            for (p in models.models[m].parts)
+            {
+                if (p.material < 0L) { continue; }
+                let source = models.models[m].materials[p.material];
+                var recipe = Recipe{key: f"{lantern}/{p.material}", source: source};
+                if (source.blend || source.name.contains("glass"))
+                {
+                    recipe.key = recipe.key + " glowing";
+                    recipe.glow = Vec3{1.0f, 0.62f, 0.3f};
+                    recipe.glowStrength = 6.0f;
+                }
+                b.add(recipe, p.mesh, placed(at, seed, scale));
+            }
+        }
+        else
+        {
+            let glow = attempt lib.material(r, "lantern glow", Surface{pattern: Pattern::Plain, color: srgb(40, 30, 20),
+                                                                      glow: srgb(255, 170, 90), emission: 4.0f});
+            attempt addProp(scene, r, lib, "sphere", glow, scaled(flame, 0.0f, 0.3f), 0.0f, false);
+        }
+        // (from the top of its handle, and a little into the stone)
+        let top = at.y + 0.52f * scale;
+        addSlab(rods, Vec3{at.x - 0.05f, top, at.z - 0.05f}, Vec3{at.x + 0.05f, hung + 0.3f, at.z + 0.05f}, 1.0f);
+        let light = PointLight{Vec3{1.0f, 0.6f, 0.28f}, 6.0f, 1.2f};
+        scene.world.spawn(Torch{Name{"lantern"}, Transform::at(flame), light, Flicker{6.0f, 0.05f, 3.0f, seed}});
+    }
+    let iron = Surface{pattern: Pattern::Brushed, color: srgb(46, 44, 42), roughness: 0.5f, metallic: 1.0f};
+    b.add(madeRecipe("lantern rods", makeSurface(iron, 64L)), rods, Mat4::identity(), false);
+    attempt b.spawn(scene, r, models);
+    return;
+}
+
 // Sponza (or the --map level) and what stands in it.
 def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> Result<Scene>
 {
     var scene: Scene;
     var lib: Library;
-    let bounds = attempt addLevel(scene, r, lib, ASSETS + "Maps/" + map + ".flen", map == "sponza");
+    var bounds: AABB;
+    if (map == "sponza" && fs::isFile(DOWNLOADS + "Sponza/Sponza.gltf")) { bounds = attempt addSponzaModel(scene, r); }
+    else
+    {
+        if (map == "sponza")
+        {
+            eprint("flame: Sponza's own model isn't there (`nsc fetch.ns --run sponza` downloads it): " +
+                   "its level, in stand-ins");
+        }
+        bounds = attempt addLevel(scene, r, lib, ASSETS + "Maps/" + map + ".flen", map == "sponza");
+    }
     let floor = bounds.lo.y < 0.0f && bounds.hi.y > 0.0f ? 0.0f : bounds.lo.y;
 
     // characters, along the middle of the atrium, scaled to a person's height in the level's units. (The other
@@ -76,11 +188,11 @@ def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> 
     attempt addProp(scene, r, lib, "sofa", attempt lib.named(r, "fabric"), scaled(Vec3{18.0f, floor, 6.5f}, PI, 3.0f));
     attempt addProp(scene, r, lib, "table", attempt lib.named(r, "wood"), scaled(Vec3{24.0f, floor, -6.0f}, 0.4f, 2.0f));
 
-    // the sun, and colored lamps circling the characters and the helmet. (The sun is turned so that round midday it
-    // shines along the atrium, onto its floor, for the light to bounce off it into the arcades; from across the
-    // atrium's narrow opening, it reached the floor at no hour.)
+    // the sun, golden, and colored lamps circling the characters and the helmet. (The sun is turned so that round
+    // midday it shines along the atrium, onto its floor, for the light to bounce off it into the arcades; from across
+    // the atrium's narrow opening, it reached the floor at no hour.)
     scene.world.spawn(Sun{Name{"sun"}, DirectionalLight{}});
-    scene.setDaylight(Daylight{hour, radians(72.0f), radians(49.0f)});
+    scene.setDaylight(Daylight{hour, radians(72.0f), radians(49.0f), 0.6f});
     let colors = [Vec3{1.0f, 0.45f, 0.2f}, Vec3{0.3f, 0.6f, 1.0f}, Vec3{0.4f, 1.0f, 0.5f}, Vec3{1.0f, 0.3f, 0.8f}];
     let bulbs = attempt lib.named(r, "glow");
     let sphere = attempt lib.mesh(r, "sphere");
@@ -97,6 +209,7 @@ def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> 
     {
         scene.world.spawn(Prop{Name{f"bulb {i}"}, scaled(Vec3{}, 0.0f, 0.15f), Model{sphere, bulbs, false}});
     }
+    if (map == "sponza") { attempt addLanterns(scene, r, lib, floor); }   // (where Sponza's ground floor is)
     player(scene, view, 300.0f, 15.0f);
     scene.environment.glow = 1.0f;
     scene.environment.fogStart = 80.0f;
@@ -106,6 +219,8 @@ def buildSponza(r: Renderer&, map: const String&, view: View, hour: float32) -> 
     // without it)
     attempt r.buildGlobalIllumination(scene);
     scene.environment.autoExposure = 0.08f;
+    // (and, exposed for the arcades, the sunlit atrium keeps some of the sun's warmth, not white)
+    scene.environment.highlightHue = 0.5f;
     return scene;
 }
 

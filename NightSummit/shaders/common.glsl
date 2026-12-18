@@ -41,7 +41,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Fr
     DirectionalLight dirLights[MAX_DIR_LIGHTS];
     PointLight pointLights[MAX_POINT_LIGHTS];
     SpotLight spotLights[MAX_SPOT_LIGHTS];
-    vec4 extra;               // area lights, bloom's strength, emission's glow's strength; then unused
+    vec4 extra;               // area lights, bloom's strength, emission's glow's strength, highlights' hue kept
     AreaLight areaLights[MAX_AREA_LIGHTS];
     Dissolve dissolves[MAX_DISSOLVES];
     vec4 environment;         // the environment map's brightness (0: none, the sky's gradient instead), how far it is
@@ -58,6 +58,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Fr
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Joints { mat4 m[]; };
 
+// (passes with push constants of their own define OWN_PUSH first: the ocean's, ocean.glsl)
+#ifndef OWN_PUSH
 layout(push_constant) uniform Draw
 {
     mat4 world;
@@ -82,3 +84,4 @@ float dissolveAbove(sampler2D noise, vec2 uv)
     vec4 cut = draw.frame.dissolves[d].cut;
     return textureLod(noise, uv / draw.material.z * cut.z, 0.0).r - cut.x;
 }
+#endif

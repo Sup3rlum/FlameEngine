@@ -1,0 +1,441 @@
+// flame::ocean - an open sea's waves, made by inverse FFTs of a statistical wave spectrum (Tessendorf, "Simulating
+// Ocean Water", 2001), as films and games make theirs. Flame had nothing like it: its water was a flat sheet with a
+// normal map drifting over it.
+//
+// A sea is a sum of countless waves, each going its own way at the speed its length gives it in deep water
+// (w = sqrt(g k)), their sizes drawn at random from how much of a sea's height waves of that length and direction
+// usually hold: here a JONSWAP spectrum (Goda's form, by significant wave height and peak period) spread round the
+// way the waves go (Donelan and Banner's spreading), for the sea the wind raises and for a swell come from far off.
+// That spectrum is made here, on the CPU, once: each wave's amplitude and phase at the start, for the waves of three
+// tiles (cascades) of OCEAN_SIZE by OCEAN_SIZE, a large one for the long waves, a middling one and a small one for
+// the ripples, each holding its own band of wave lengths (Sea.patches).
+//
+// Each frame the renderer (Renderer::updateOcean) turns the waves on to that moment on the GPU (ocean_evolve.comp),
+// with the spectra of the heights' slopes and of the sideways displacement that sharpens the crests and flattens
+// the troughs ("choppy" waves) and its derivatives, then takes them back to the tiles' places by inverse FFTs, rows
+// then columns (ocean_fft.comp), and keeps them in two images a cascade with their mip levels (ocean_assemble.comp):
+// the displacement, and the slopes. The surface (ocean.vert) is a grid of rings round the camera, as far out as it
+// sees, each ring farther out than the last by as much as the camera is farther from it, which samples the
+// displacement as finely as its spacing allows; and its pixels (ocean.frag) take their normals from the slopes, with
+// foam where the displacement folds the surface over (where its Jacobian drops toward 0, at breaking crests), and
+// near the shore, all into the G-buffer, lit and reflected as everything else is.
+//
+// Near land (Sea.shore) the waves are smaller as the water gets shallower, and the water's color is lighter.
+
+import std::collections;
+import std::math;
+import flame::math;
+
+const OCEAN_SIZE = 256L;            // the cascades' tiles: waves on a grid this many a side (ocean.glsl's N)
+const OCEAN_CASCADES = 3L;
+const OCEAN_PERIOD = 200.0f;        // seconds after which the sea comes round again (each wave's frequency is rounded
+                                    // to a whole number of cycles in it): the time stays small, and exact
+const OCEAN_SEGMENTS = 512L;        // the surface's grid: points round a ring,
+const OCEAN_RINGS = 1024L;          // and the most rings
+const GRAVITY = 9.81f;
+
+// Waves that go one way: a sea the wind raises, or a swell come from far off.
+struct WaveTrain
+{
+    var height: float32;            // significant wave height (m): the average of the highest third, trough to crest
+    var period: float32 = 6.0f;     // the seconds between the crests of the waves that hold the most of it
+    var toward: Vec2 = Vec2{0.0f, -1.0f};   // the way they go (x, z)
+    var narrow: float32;            // how narrowly they keep to that way: 0 for a wind's sea (Donelan and Banner's
+                                    // spreading); a swell's, 8 or more (the larger, the narrower)
+}
+
+// What the sea is over near land: a grid of how deep it is and how much of the open sea's waves reach each place.
+// Past its edges the sea is open and deep, so its edges should be too.
+struct Shore
+{
+    var corner: Vec2;               // the grid's first texel's corner (x, z)
+    var cell: float32 = 1.0f;       // how wide a texel is (m)
+    var width: int64;               // texels along x,
+    var height: int64;              // and along z
+    var depths: List<float32>;      // how far below the still water the ground is, row (z) by row (negative: land)
+    var waves: List<float32>;       // how much of the waves reach there (0 to 1)
+
+    // Whether there's no grid (or one whose lists don't fill it): open sea everywhere.
+    def isOpen() -> bool
+    {
+        let n = width * height;
+        return n <= 0L || depths.len() != n || waves.len() != n;
+    }
+
+    // The texels the renderer uploads: depth, waves, then unused, four floats each; for no grid, one texel of open
+    // sea.
+    def texels() -> List<float32>
+    {
+        if (isOpen()) { return [1000.0f, 1.0f, 0.0f, 0.0f]; }
+        var out: List<float32>;
+        for (i in Range(width * height)) { out.extend([depths[i], waves[i], 0.0f, 0.0f]); }
+        return out;
+    }
+}
+
+struct Sea
+{
+    var on: bool;                   // whether there is one (Renderer::buildOcean made its waves)
+    var level: float32;             // the still water's height
+    var sea: WaveTrain = WaveTrain{0.8f, 4.5f};
+    var swell: WaveTrain = WaveTrain{0.0f, 9.0f, Vec2{0.0f, -1.0f}, 10.0f};
+    var patches: Vec3 = Vec3{600.0f, 87.0f, 14.0f};    // the cascades' tiles' sides (m); the bands of wave lengths
+                                    // they hold part where the next holds six of its longest
+    var choppiness: float32 = 0.85f;    // how far the waves move the water sideways: how sharp the crests are
+    var deep: Vec3 = Vec3{0.006f, 0.022f, 0.032f};     // the water's color (linear), where it is deep,
+    var shallow: Vec3 = Vec3{0.05f, 0.12f, 0.1f};      // and over the ground near the shore,
+    var clarity: float32 = 2.5f;    // as far down as the ground shows (m)
+    var scatter: Vec3 = Vec3{0.05f, 0.16f, 0.13f};     // light through the crests, toward the sun
+    var foam: float32 = 0.9f;       // how readily crests break into foam: where the waves squeeze the surface to less
+                                    // than this of its area, folding it over (0: never)
+    var shoreFoam: float32 = 0.5f;  // how deep the water is where waves still break on the shore (m; 0: none)
+    var seed: int64 = 1L;
+    var shore: Shore;
+}
+
+// What the ocean's shaders read about it, each frame (ocean.glsl's OceanData, member for member).
+struct OceanData
+{
+    var patches: Vec4;      // the cascades' sides (m); choppiness
+    var grid: Vec4;         // rings drawn, the angle between the points round a ring, how high the camera is over the
+                            // water (the rings' scale), points round a ring
+    var center: Vec4;       // the grid's center (x, z); the still water's height; the time (in OCEAN_PERIOD)
+    var shore: Vec4;        // the shore's grid: its corner (x, z), how far it reaches along x and z
+    var deep: Vec4;         // the water's color where deep; foam (Sea.foam)
+    var shallow: Vec4;      // and near the shore; clarity
+    var scatter: Vec4;      // light through the crests; shore foam's depth
+}
+
+// The ocean's passes' push constants (ocean.glsl's Push).
+struct OceanConstants
+{
+    var frame: uint64;
+    var ocean: uint64;
+    var params: Vec4;
+}
+
+// ---- the spectrum
+
+// Goda's JONSWAP spectrum (peak enhancement 3.3): how much of a sea of significant wave height `height`, whose
+// waves of period `period` hold the most, its waves of angular frequency `w` hold (m^2 s).
+def jonswap(w: float64, height: float64, period: float64) -> float64
+{
+    if (w <= 0.0 || height <= 0.0 || period <= 0.0) { return 0.0; }
+    let gamma = 3.3;
+    let beta = 0.0624 / (0.230 + 0.0336 * gamma - 0.185 / (1.9 + gamma)) * (1.094 - 0.01915 * log(gamma));
+    let f = w / (2.0 * PI64);
+    let tf = period * f;
+    let sigma = tf <= 1.0 ? 0.07 : 0.09;
+    let peak = pow(gamma, exp(-(tf - 1.0) * (tf - 1.0) / (2.0 * sigma * sigma)));
+    let perHertz = beta * height * height / (period * period * period * period) / pow(f, 5.0) *
+                   exp(-1.25 / (tf * tf * tf * tf)) * peak;
+    return perHertz / (2.0 * PI64);
+}
+
+// How a wave train's waves spread round the way they go: the share going `theta` radians off it, of those of
+// frequency `ratio` times the peak's. Donelan and Banner's sech^2, widest away from the peak; or as narrow as `narrow`
+// says, the same at every frequency (a swell's).
+def spreading(theta: float64, ratio: float64, narrow: float64) -> float64
+{
+    var beta = narrow;
+    if (beta <= 0.0)
+    {
+        if (ratio < 0.95) { beta = 2.61 * pow(ratio, 1.3); }
+        else if (ratio < 1.6) { beta = 2.28 * pow(ratio, -1.3); }
+        else { beta = pow(10.0, -0.4 + 0.8393 * exp(-0.567 * log(ratio * ratio))); }
+    }
+    let x = minf64(absf64(beta * theta), 40.0);
+    let cosh = (exp(x) + exp(-x)) * 0.5;
+    return beta / (2.0 * tanh(beta * PI64)) / (cosh * cosh);
+}
+
+// How much of `train` the waves of wave vector (kx, kz) hold, per unit area of wave vectors (m^4).
+def directional(train: const WaveTrain&, kx: float64, kz: float64) -> float64
+{
+    let k = sqrt(kx * kx + kz * kz);
+    if (k <= 0.0 || train.height <= 0.0f) { return 0.0; }
+    let g = GRAVITY as float64;
+    let w = sqrt(g * k);
+    let peak = 2.0 * PI64 / train.period as float64;
+    var theta = atan2(kz, kx) - atan2(train.toward.y as float64, train.toward.x as float64);
+    while (theta > PI64) { theta -= 2.0 * PI64; }
+    while (theta < -PI64) { theta += 2.0 * PI64; }
+    // (over frequency and direction, to over the wave vector: dw dtheta = (dw/dk) / k d^2k)
+    return jonswap(w, train.height as float64, train.period as float64) * spreading(theta, w / peak, train.narrow as float64) *
+           (g / (2.0 * w)) / k;
+}
+
+// Where cascade `c`'s band of wave numbers ends (rad/m): where the next cascade holds six of its longest waves.
+def bandEnd(sea: const Sea&, c: int64) -> float64
+{
+    if (c >= OCEAN_CASCADES - 1L) { return 1e30; }
+    return 6.0 * 2.0 * PI64 / patchOf(sea, c + 1L) as float64;
+}
+
+def patchOf(sea: const Sea&, c: int64) -> float32 { return c == 0L ? sea.patches.x : c == 1L ? sea.patches.y : sea.patches.z; }
+
+// The wave number along a side of the tile, of texel `i` (in the FFT's order: from 0 up, then the negative ones).
+def waveNumber(i: int64) -> int64 { return i < OCEAN_SIZE / 2L ? i : i - OCEAN_SIZE; }
+
+// The waves in cascade `c` at texel (x, y): their wave vector, or (0, 0) for none (the middle, the Nyquist row and
+// column, whose opposites the grid doesn't hold, and those outside the cascade's band).
+def waveVector(sea: const Sea&, c: int64, x: int64, y: int64) -> (float64, float64)
+{
+    if (x == OCEAN_SIZE / 2L || y == OCEAN_SIZE / 2L) { return (0.0, 0.0); }
+    let dk = 2.0 * PI64 / patchOf(sea, c) as float64;
+    let kx = waveNumber(x) as float64 * dk;
+    let kz = waveNumber(y) as float64 * dk;
+    let k = sqrt(kx * kx + kz * kz);
+    let start = c == 0L ? 0.0 : bandEnd(sea, c - 1L);
+    if (k < start || k >= bandEnd(sea, c)) { return (0.0, 0.0); }
+    return (kx, kz);
+}
+
+// A number in (0, 1), from where it is in the spectrum and the sea's seed.
+def uniform(x: int64, y: int64, c: int64, seed: int64, which: int64) -> float64
+{
+    var h = (x * 73856093L + y * 19349663L + c * 83492791L + which * 2654435761L + seed * 97531L) & 0xFFFFFFFFL;
+    for (step in Range(3L))
+    {
+        h = ((h ^ (h >> 16L)) * 73244475L) & 0xFFFFFFFFL;
+    }
+    h = h ^ (h >> 16L);
+    return (h as float64 + 0.5) / 4294967296.0;
+}
+
+// The spectrum the renderer starts the waves from: for each cascade's texels, a wave's complex amplitude at the
+// start, h0(k), and the complex conjugate of its opposite's, conj(h0(-k)): four floats a texel, OCEAN_SIZE a row, the
+// cascades' tiles one under another. Each wave train is scaled so the waves the grids hold are as high as it says.
+def oceanSpectrum(sea: const Sea&) -> List<float32>
+{
+    let n = OCEAN_SIZE;
+    let trains = [sea.sea, sea.swell];
+    // how much of each train the grids hold, to scale it to what it should be
+    var scales: List<float64>;
+    for (train in trains)
+    {
+        var held = 0.0;
+        for (c in Range(OCEAN_CASCADES))
+        {
+            let dk = 2.0 * PI64 / patchOf(sea, c) as float64;
+            for (y in Range(n))
+            {
+                for (x in Range(n))
+                {
+                    let (kx, kz) = waveVector(sea, c, x, y);
+                    held += directional(train, kx, kz) * dk * dk;
+                }
+            }
+        }
+        let wanted = (train.height * train.height) as float64 / 16.0;
+        scales.append(held > 0.0 ? wanted / held : 0.0);
+    }
+    // each wave's amplitude, at random about what the spectrum says (a normal variable each for its two parts)
+    var h0 = List<float32>::filled(0.0f, n * n * OCEAN_CASCADES * 2L);
+    for (c in Range(OCEAN_CASCADES))
+    {
+        let dk = 2.0 * PI64 / patchOf(sea, c) as float64;
+        for (y in Range(n))
+        {
+            for (x in Range(n))
+            {
+                let (kx, kz) = waveVector(sea, c, x, y);
+                var s = 0.0;
+                for (t in Range(2L)) { s += directional(trains[t], kx, kz) * scales[t]; }
+                if (s <= 0.0) { continue; }
+                // Box-Muller
+                let u1 = uniform(x, y, c, sea.seed, 0L);
+                let u2 = uniform(x, y, c, sea.seed, 1L);
+                let r = sqrt(-2.0 * log(u1));
+                let amplitude = sqrt(s * dk * dk) * 0.5;
+                let at = ((c * n + y) * n + x) * 2L;
+                h0[at] = (r * cos(2.0 * PI64 * u2) * amplitude) as float32;
+                h0[at + 1L] = (r * sin(2.0 * PI64 * u2) * amplitude) as float32;
+            }
+        }
+    }
+    var out = List<float32>::filled(0.0f, n * n * OCEAN_CASCADES * 4L);
+    for (c in Range(OCEAN_CASCADES))
+    {
+        for (y in Range(n))
+        {
+            for (x in Range(n))
+            {
+                let at = ((c * n + y) * n + x) * 2L;
+                let opposite = ((c * n + (n - y) % n) * n + (n - x) % n) * 2L;
+                let to = ((c * n + y) * n + x) * 4L;
+                out[to] = h0[at];
+                out[to + 1L] = h0[at + 1L];
+                out[to + 2L] = h0[opposite];
+                out[to + 3L] = -h0[opposite + 1L];
+            }
+        }
+    }
+    return out;
+}
+
+// How high the sea starting from `spectrum` is, all its cascades' waves together: the significant wave height of
+// the heights at the start (four times their standard deviation, by Parseval's theorem from the waves' amplitudes).
+def significantHeight(spectrum: const List<float32>&) -> float32
+{
+    var variance = 0.0;
+    var i = 0L;
+    while (i < spectrum.len())
+    {
+        // h(k) at the start: h0(k) + conj(h0(-k))
+        let re = (spectrum[i] + spectrum[i + 2L]) as float64;
+        let im = (spectrum[i + 1L] + spectrum[i + 3L]) as float64;
+        variance += re * re + im * im;
+        i += 4L;
+    }
+    return (4.0 * sqrt(variance)) as float32;
+}
+
+// ---- the surface
+
+// The surface's grid: OCEAN_RINGS + 1 rings of OCEAN_SEGMENTS points (ocean.vert places them), as triangles between
+// each ring and the next.
+def oceanGrid() -> List<uint32>
+{
+    let m = OCEAN_SEGMENTS;
+    var out: List<uint32>;
+    out.reserve(OCEAN_RINGS * m * 6L);
+    for (ring in Range(OCEAN_RINGS))
+    {
+        for (s in Range(m))
+        {
+            let a = (ring * m + s) as uint32;
+            let b = (ring * m + (s + 1L) % m) as uint32;
+            let c = a + m as uint32;
+            let d = b + m as uint32;
+            out.extend([a, c, d, a, d, b]);
+        }
+    }
+    return out;
+}
+
+// The angle between the grid's points round a ring, and between one ring and the next as seen from its middle.
+def oceanStep() -> float32 { return 2.0f * PI / OCEAN_SEGMENTS as float32; }
+
+// How many of the grid's rings reach `reach` from a camera `above` over the water: ring i is above * sinh(i * step)
+// out (its spacing as wide, seen from the camera, as a ring's points are apart).
+def ringsFor(above: float32, reach: float32) -> int64
+{
+    let x = (reach / above) as float64;
+    let u = log(x + sqrt(x * x + 1.0));
+    let rings = ceil(u / oceanStep() as float64) as int64 + 1L;
+    return rings < OCEAN_RINGS ? rings : OCEAN_RINGS;
+}
+
+// The moment the waves are at, `time` seconds in: within OCEAN_PERIOD, after which they come round again.
+def oceanTime(time: float32) -> float32 { return fmod(time as float64, OCEAN_PERIOD as float64) as float32; }
+
+def minf64(a: float64, b: float64) -> float64 { return a < b ? a : b; }
+def absf64(x: float64) -> float64 { return x < 0.0 ? -x : x; }
+
+const PI64 = 3.141592653589793;
+
+// ---- tests
+
+test "the spectrum's waves are as high as the sea says, mostly going its way"
+{
+    var sea = Sea{};
+    sea.sea = WaveTrain{1.2f, 5.0f, Vec2{0.6f, -0.8f}, 0.0f};
+    let spectrum = oceanSpectrum(sea);
+    expectEq(spectrum.len(), OCEAN_SIZE * OCEAN_SIZE * OCEAN_CASCADES * 4L);
+    let h = significantHeight(spectrum);
+    expect(h > 1.2f * 0.9f && h < 1.2f * 1.1f);
+    // more of it going the wave train's way than the other
+    var along = 0.0;
+    var against = 0.0;
+    for (c in Range(OCEAN_CASCADES))
+    {
+        for (y in Range(OCEAN_SIZE))
+        {
+            for (x in Range(OCEAN_SIZE))
+            {
+                let (kx, kz) = waveVector(sea, c, x, y);
+                let at = ((c * OCEAN_SIZE + y) * OCEAN_SIZE + x) * 4L;
+                let e = (spectrum[at] * spectrum[at] + spectrum[at + 1L] * spectrum[at + 1L]) as float64;
+                if (kx * 0.6 - kz * 0.8 > 0.0) { along += e; } else { against += e; }
+            }
+        }
+    }
+    expect(along > against * 20.0);
+    // a swell adds its own
+    sea.swell = WaveTrain{0.9f, 9.0f, Vec2{0.0f, -1.0f}, 10.0f};
+    let both = significantHeight(oceanSpectrum(sea));
+    let wanted = sqrtf(1.2f * 1.2f + 0.9f * 0.9f);
+    expect(both > wanted * 0.75f && both < wanted * 1.25f);
+    // and none at all is none
+    expect(significantHeight(oceanSpectrum(Sea{sea: WaveTrain{0.0f}})) == 0.0f);
+}
+
+test "a wave's opposite is where the inverse FFT needs it, so the heights come out real"
+{
+    let sea = Sea{};
+    let spectrum = oceanSpectrum(sea);
+    let n = OCEAN_SIZE;
+    for (probe in [(3L, 5L), (17L, 250L), (200L, 1L), (0L, 9L)])
+    {
+        let (x, y) = probe;
+        let c = 1L;
+        let at = ((c * n + y) * n + x) * 4L;
+        let opposite = ((c * n + (n - y) % n) * n + (n - x) % n) * 4L;
+        // conj(h0(-k)) here is the conjugate of h0 there, and the other way round
+        expect(spectrum[at + 2L] == spectrum[opposite] && spectrum[at + 3L] == -spectrum[opposite + 1L]);
+        expect(spectrum[opposite + 2L] == spectrum[at] && spectrum[opposite + 3L] == -spectrum[at + 1L]);
+    }
+    // nothing in the middle or on the Nyquist row and column
+    for (c in Range(OCEAN_CASCADES))
+    {
+        for (i in Range(n))
+        {
+            for (at in [((c * n + n / 2L) * n + i) * 4L, ((c * n + i) * n + n / 2L) * 4L, ((c * n) * n) * 4L])
+            {
+                expect(spectrum[at] == 0.0f && spectrum[at + 1L] == 0.0f);
+            }
+        }
+    }
+}
+
+test "the cascades' bands of wave numbers meet without overlapping"
+{
+    let sea = Sea{};
+    expect(bandEnd(sea, 0L) < bandEnd(sea, 1L));
+    // each band's longest waves have at least four texels a wave length in its own tile, and its shortest at least
+    // the two the FFT needs
+    for (c in Range(OCEAN_CASCADES))
+    {
+        let texel = patchOf(sea, c) as float64 / OCEAN_SIZE as float64;
+        let shortest = c == OCEAN_CASCADES - 1L ? 2.0 * texel : 2.0 * PI64 / bandEnd(sea, c);
+        expect(shortest >= 2.0 * texel * 0.999);
+        if (c < OCEAN_CASCADES - 1L) { expect(shortest / texel >= 4.0); }
+    }
+    let (kx, kz) = waveVector(sea, 0L, 1L, 0L);
+    expect(kx > 0.0 && kz == 0.0);
+}
+
+test "the surface's grid: every ring joined to the next, round and round"
+{
+    let grid = oceanGrid();
+    expectEq(grid.len(), OCEAN_RINGS * OCEAN_SEGMENTS * 6L);
+    var most = 0u;
+    for (i in grid) { if (i > most) { most = i; } }
+    expectEq(most as int64, (OCEAN_RINGS + 1L) * OCEAN_SEGMENTS - 1L);
+    // as many rings as reach the far plane, from near the water or high over it
+    let low = ringsFor(2.0f, 1500.0f);
+    let high = ringsFor(60.0f, 1500.0f);
+    expect(low > high && low < OCEAN_RINGS);
+    let u = (low - 1L) as float64 * oceanStep() as float64;
+    expect(2.0 * (exp(u) - exp(-u)) * 0.5 >= 1500.0);
+}
+
+test "the shaders' structs are laid out as they are, and the push constants fit"
+{
+    expectEq(sizeof(OceanData), 112L);
+    expectEq(sizeof(OceanConstants), 32L);
+    expectEq(Shore{}.texels().len(), 4L);
+    expect(Shore{}.isOpen() && Shore{width: 2L, height: 1L, depths: [1.0f], waves: [1.0f]}.isOpen());
+    expectEq(Shore{width: 2L, height: 1L, depths: [1.0f, 2.0f], waves: [1.0f, 0.5f]}.texels().len(), 8L);
+}

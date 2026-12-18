@@ -27,7 +27,7 @@ with and without one feature (`--off`).
 <td><img src="NightSummit/docs/signs.jpg" width="440"><br><sub>Seoul's signs, lettered in real Korean; each is a rectangle light</sub></td>
 </tr>
 <tr>
-<td><img src="NightSummit/docs/cove.jpg" width="440"><br><sub><b>The cove</b>: photoscanned cliffs, a fort and ships at anchor, about 39 million triangles</sub></td>
+<td><img src="NightSummit/docs/cove.jpg" width="440"><br><sub><b>The cove</b>: photoscanned cliffs, a fort and ships at anchor on an FFT ocean, about 39 million triangles</sub></td>
 <td><img src="NightSummit/docs/bay.jpg" width="440"><br><sub>The cove from above: the beach, the pier, and the fort on its headland</sub></td>
 </tr>
 <tr>
@@ -36,7 +36,7 @@ with and without one feature (`--off`).
 </tr>
 <tr>
 <td><img src="NightSummit/docs/dusk.jpg" width="440"><br><sub>The castle's courtyard at dusk: two cars in flake paint, and Flame's characters</sub></td>
-<td><img src="NightSummit/docs/atrium.jpg" width="440"><br><sub><b>Sponza</b>, Flame's own showcase scene, in pale stone with global illumination</sub></td>
+<td><img src="NightSummit/docs/atrium.jpg" width="440"><br><sub><b>Sponza</b>, Flame's own showcase scene, in its own textures, with global illumination</sub></td>
 </tr>
 <tr>
 <td><img src="NightSummit/docs/hall.jpg" width="440"><br><sub><b>The gallery</b>: the afternoon sun across a marble hall, bounced round it by global illumination</sub></td>

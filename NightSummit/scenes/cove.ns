@@ -2,8 +2,9 @@
 // textures (CC0; `nsc fetch.ns --run cove` downloads them into assets/): a bay between two headlands of
 // photoscanned cliffs, a sandy beach with a wooden pier, a fort on the eastern headland put together from its
 // modular kit, with cannons on its walls, three ships at anchor, cargo on the beach and the pier, lanterns that light
-// up at dusk, rocks along the waterline, and ferns, grass and shrubs on the land above. The sea is a sheet of moving
-// waves that reflects the rest.
+// up at dusk, rocks along the waterline, and ferns, grass and shrubs on the land above. The sea is an ocean of waves
+// summed by FFTs each frame (flame::ocean), a breeze's and a long swell's, rolling in toward the beach: smaller in the
+// bay, and breaking where they reach the sand. It reflects the rest.
 //
 // The ground is one material in three layers, wet sand, bare rocky ground and moss over rock, mixed by weights its
 // mesh carries and where their height maps say (Renderer.layer). The plants' leaves are cut out of their cards by
@@ -23,6 +24,7 @@ import flame::scene;
 import flame::materials;
 import flame::renderer;
 import flame::gltf;
+import flame::ocean;
 import scenes::common;
 
 const PLATEAU = 9.0f;           // the headlands' tops, just under the cliffs' rims
@@ -192,16 +194,42 @@ def addGround(b: Batches&) -> Result<void>
 def minl(a: int64, b: int64) -> int64 { return a < b ? a : b; }
 def clampi(x: int64, lo: int64, hi: int64) -> int64 { return x < lo ? lo : (x > hi ? hi : x); }
 
-// The sea: a sheet at the waterline out to the horizon, its waves drifting.
-def addSea(scene: Scene&, r: Renderer&, lib: Library&) -> Result<void>
+// The sea (flame::ocean): a breeze's waves and a long swell, both coming in from the open sea toward the beach,
+// smaller inside the bay, which the headlands shelter, and smaller still as the water gets shallow, breaking on
+// the shore; out past the headlands, to the horizon.
+def coveSea() -> Sea
 {
-    var sheet: MeshData;
-    addFace(sheet, Vec3{-1500.0f, 0.0f, 1500.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, -1.0f}, 3000.0f, 3000.0f, 14.0f);
-    let mesh = attempt r.addMesh(sheet);
-    let water = attempt lib.material(r, "sea", Surface{pattern: Pattern::Water, color: srgb(16, 46, 52), roughness: 0.05f,
-                                                       bump: 2.0f, seed: 3L, flow: 0.012f}, 512L);
-    scene.world.spawn(Prop{Name{"sea"}, Transform{}, Model{mesh, water, false}});
-    return;
+    var sea = Sea{on: true};
+    sea.sea = WaveTrain{1.0f, 5.2f, Vec2{-0.24f, -0.97f}, 0.0f};
+    sea.swell = WaveTrain{0.7f, 10.0f, Vec2{0.12f, -0.99f}, 12.0f};
+    sea.shore = coveShore();
+    return sea;
+}
+
+// What the sea is over, round the bay, 1.5 m a texel: how deep the ground is under the water (the ground's grid,
+// addGround's, and past it open sea); and how much of the open sea's waves get there: two thirds of them in the bay,
+// and less over the last few meters of depth.
+def coveShore() -> Shore
+{
+    let cell = 1.5f;
+    let n = 400L;
+    var shore = Shore{Vec2{-300.0f, -200.0f}, cell, n, n};
+    shore.depths = List<float32>::withCapacity(n * n);
+    shore.waves = List<float32>::withCapacity(n * n);
+    for (j in Range(n))
+    {
+        for (i in Range(n))
+        {
+            let x = shore.corner.x + (i as float32 + 0.5f) * cell;
+            let z = shore.corner.y + (j as float32 + 0.5f) * cell;
+            let ground = x >= -200.0f && x <= 200.0f && z >= -200.0f && z <= 230.0f;
+            let depth = ground ? -groundAt(x, z) : 60.0f;
+            let sheltered = lerpf(0.65f, 1.0f, smoothstepf(70.0f, 170.0f, z));
+            shore.depths.append(depth);
+            shore.waves.append(smoothstepf(0.0f, 2.5f, depth) * sheltered);
+        }
+    }
+    return shore;
 }
 
 // ---- models
@@ -498,7 +526,7 @@ def addLantern(scene: Scene&, b: Batches&, models: Models&, at: Vec3, yaw: float
     attempt addModel(b, models, "wooden_lantern_01", placed(at, yaw, scale), true);
     let light = PointLight{Vec3{1.0f, 0.6f, 0.28f}, 8.0f, 1.2f};
     scene.world.spawn(Torch{Name{"lantern"}, Transform::at(at + Vec3{0.0f, 0.2f * scale, 0.0f}), light,
-                            Flicker{8.0f, 0.2f, 6.0f + seed, seed}});
+                            Flicker{8.0f, 0.2f, 6.0f, seed}});
     return;
 }
 
@@ -558,7 +586,6 @@ def buildCove(r: Renderer&, view: View, hour: float32) -> Result<Scene>
     var scene: Scene;
     var models: Models;
     var b: Batches;
-    var lib: Library;
     attempt addGround(b);
     attempt addCliffs(b, models);
     attempt addRocks(b, models);
@@ -567,7 +594,8 @@ def buildCove(r: Renderer&, view: View, hour: float32) -> Result<Scene>
     attempt addPier(b, models);
     attempt addShips(b, models);
     attempt addCargo(scene, b, models);
-    attempt addSea(scene, r, lib);
+    scene.sea = coveSea();
+    attempt r.buildOcean(scene.sea);
 
     attempt b.spawn(scene, r, models);
     eprint(f"flame: the cove: {b.recipes.len()} materials, {b.triangles(models) / 1000L}k triangles, " +

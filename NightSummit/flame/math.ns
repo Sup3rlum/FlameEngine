@@ -23,6 +23,7 @@ def clampf(x: float32, lo: float32, hi: float32) -> float32 { return x < lo ? lo
 def lerpf(a: float32, b: float32, t: float32) -> float32 { return a + (b - a) * t; }
 def radians(degrees: float32) -> float32 { return degrees * PI / 180.0f; }
 def floorf(x: float32) -> float32 { return floor(x as float64) as float32; }
+def ceilf(x: float32) -> float32 { return ceil(x as float64) as float32; }
 def fractf(x: float32) -> float32 { return x - floorf(x); }
 def asinf(x: float32) -> float32 { return asin(clampf(x, -1.0f, 1.0f) as float64) as float32; }
 def smoothstepf(lo: float32, hi: float32, x: float32) -> float32
